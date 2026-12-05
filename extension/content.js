@@ -1,356 +1,512 @@
-const PROVIDERS = {
-    "gemini.google.com": {
-        name: "Gemini",
-        input: 'div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"]',
-        sendBtn: 'button.send-button, button[aria-label*="Send" i], button[aria-label*="Envoyer" i]',
-        response: 'message-content, .model-response-text',
-        stopBtn: 'button[aria-label*="Stop" i]'
-    },
-    "aistudio.google.com": {
-        name: "Google AI Studio",
-        input: 'textarea.textarea, textarea, div[contenteditable="true"]',
-        sendBtn: 'button.run-button, button[aria-label*="Run" i], button[type="submit"]',
-        response: '.chat-turn-content, ms-chat-turn, .model-prompt-container',
-        stopBtn: 'button.stop-button, button[aria-label*="Stop" i]'
-    },
-    "claude.ai": {
-        name: "Claude",
-        input: 'div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"]',
-        sendBtn: 'button[aria-label*="Send" i], button[aria-label*="Envoyer" i]',
-        response: '.font-claude-message, .font-claude-response, [data-testid="chat-message-content"]',
-        stopBtn: 'button[aria-label*="Stop" i]'
-    },
-    "chatgpt.com": {
-        name: "ChatGPT",
-        input: '#prompt-textarea, div[contenteditable="true"]#prompt-textarea',
-        sendBtn: 'button[data-testid="send-button"], button[aria-label*="Send" i], button[aria-label*="Envoyer" i]',
-        response: 'div[data-message-author-role="assistant"]',
-        stopBtn: 'button[data-testid="stop-button"]'
-    },
-    "chat.deepseek.com": {
-        name: "DeepSeek",
-        input: 'textarea#chat-input, textarea',
-        sendBtn: 'div[role="button"][aria-disabled="false"], button[type="submit"]',
-        response: '.ds-markdown',
-        stopBtn: null
+(function () {
+  "use strict";
+
+  if (window.__AG_BRIDGE_V3_LOADED__) return;
+  window.__AG_BRIDGE_V3_LOADED__ = true;
+
+  var PROVIDERS = window.__AG_BRIDGE_PROVIDERS__;
+  var HUD_MOD = window.__AG_BRIDGE_HUD__;
+  if (!PROVIDERS || !HUD_MOD) return;
+
+  var HUB_URL = "ws://127.0.0.1:4545";
+  var LARGE_PROMPT_CHARS = 20000;
+  var RECONNECT_MS = 3000;
+  var ROUTE_POLL_MS = 1500;
+
+  var tabId = getOrCreateTabId();
+  var provider = PROVIDERS.detectProvider(window.location);
+  var forcedCollector = false;
+  var autoConnect = false;
+  var dedicated = false;
+  var busy = false;
+  var ws = null;
+  var reconnectTimer = null;
+  var lastHref = window.location.href;
+  var hud = null;
+  var hudMounted = false;
+
+  function getOrCreateTabId() {
+    var key = "__ag_bridge_tab_id__";
+    try {
+      var existing = sessionStorage.getItem(key);
+      if (existing) return existing;
+      var suffix = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+        ? crypto.randomUUID().slice(0, 8)
+        : Math.random().toString(36).slice(2, 10);
+      var id = "tab-" + suffix;
+      sessionStorage.setItem(key, id);
+      return id;
+    } catch (_) {
+      return "tab-" + Math.random().toString(36).slice(2, 10);
     }
-};
+  }
 
-const currentHost = Object.keys(PROVIDERS).find(host => window.location.hostname.includes(host));
-const provider = PROVIDERS[currentHost] || {
-    name: window.location.hostname,
-    input: 'div[contenteditable="true"], textarea',
-    sendBtn: 'button[type="submit"], button[aria-label*="Send"]',
-    response: '.markdown, message-content',
-    stopBtn: null
-};
+  function autoConnectKey() {
+    return "ag_auto_connect:" + window.location.origin;
+  }
 
-let ws = null;
-let isTabDedicated = false;
-let retryTimer = null;
+  function loadAutoConnect(cb) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        var key = autoConnectKey();
+        chrome.storage.local.get([key], function (res) {
+          cb(Boolean(res && res[key]));
+        });
+        return;
+      }
+    } catch (_) {}
+    cb(false);
+  }
 
-const statusBtn = document.createElement('div');
-statusBtn.style.cssText = `
-  position: fixed;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 999999;
-  padding: 7px 18px;
-  border-radius: 22px;
-  border: 1px solid #444;
-  background: #1e1e1e;
-  color: #fff;
-  font-family: system-ui, -apple-system, sans-serif;
-  cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0,0,0,0.45);
-  transition: all 0.2s ease;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  user-select: none;
-`;
+  function saveAutoConnect(val) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        var obj = {};
+        obj[autoConnectKey()] = Boolean(val);
+        chrome.storage.local.set(obj);
+      }
+    } catch (_) {}
+  }
 
-const statusLabel = document.createElement('div');
-statusLabel.style.cssText = `
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.2px;
-`;
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
 
-const watermarkLabel = document.createElement('div');
-watermarkLabel.innerText = 'Powered by Trignod.ai';
-watermarkLabel.style.cssText = `
-  font-size: 10px;
-  font-weight: 500;
-  color: rgba(255, 255, 255, 0.65);
-  letter-spacing: 0.4px;
-`;
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var st = window.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
 
-statusBtn.appendChild(statusLabel);
-statusBtn.appendChild(watermarkLabel);
-updateUI('standby');
-document.body.appendChild(statusBtn);
-
-function updateUI(state) {
-    if (state === 'standby') {
-        statusLabel.innerText = `⚪ Click to dedicate (${provider.name}) to Antigravity`;
-        statusBtn.style.background = '#242424';
-        statusBtn.style.borderColor = '#555';
-    } else if (state === 'connecting') {
-        statusLabel.innerText = `🟡 Connecting (${provider.name}) to Antigravity MCP...`;
-        statusBtn.style.background = '#4d3800';
-        statusBtn.style.borderColor = '#f5b000';
-    } else if (state === 'connected') {
-        statusLabel.innerText = `🟢 (${provider.name}) Connected to Antigravity`;
-        statusBtn.style.background = '#0d3b1e';
-        statusBtn.style.borderColor = '#2ea043';
-    } else if (state === 'working') {
-        statusLabel.innerText = `🔵 (${provider.name}) Processing Antigravity Task...`;
-        statusBtn.style.background = '#0a2d4d';
-        statusBtn.style.borderColor = '#388bfd';
+  function queryVisible(selector) {
+    if (!selector) return null;
+    var nodes = document.querySelectorAll(selector);
+    for (var i = 0; i < nodes.length; i++) {
+      if (isVisible(nodes[i])) return nodes[i];
     }
-}
+    return nodes[0] || null;
+  }
 
-statusBtn.addEventListener('click', () => {
-    isTabDedicated = !isTabDedicated;
-    if (isTabDedicated) {
-        connectBridge();
-    } else {
-        clearTimeout(retryTimer);
-        if (ws) ws.close();
-        ws = null;
-        updateUI('standby');
+  function getResponseNodes() {
+    if (PROVIDERS && typeof PROVIDERS.getResponseElements === "function") {
+      return PROVIDERS.getResponseElements(provider);
     }
-});
+    var sel = provider && provider.selectors && provider.selectors.response;
+    return sel ? Array.prototype.slice.call(document.querySelectorAll(sel)) : [];
+  }
 
-function connectBridge() {
-    if (!isTabDedicated) return;
-    updateUI('connecting');
+  function computeChatKey() {
+    return window.location.origin + window.location.pathname;
+  }
 
-    ws = new WebSocket('ws://localhost:4545');
+  function computeIsEmptyChat() {
+    return getResponseNodes().length === 0;
+  }
 
-    ws.onopen = () => updateUI('connected');
-
-    ws.onmessage = async(event) => {
-        let data;
-        try {
-            data = JSON.parse(event.data);
-        } catch (e) {
-            return;
-        }
-
-        // The bridge tags every request with an id; echo it back so the reply is matched to its request.
-        const id = data.id;
-
-        if (data.type === 'replaced') {
-            isTabDedicated = false;
-            clearTimeout(retryTimer);
-            updateUI('standby');
-            return;
-        }
-
-        if (data.type === 'check_session') {
-            const existingResponses = document.querySelectorAll(provider.response).length;
-            ws.send(JSON.stringify({
-                id,
-                isEmptyChat: existingResponses === 0,
-                chatKey: window.location.origin + window.location.pathname
-            }));
-            return;
-        }
-
-        updateUI('working');
-        try {
-            const reply = await askWebProvider(data.prompt);
-            ws.send(JSON.stringify({ id, reply }));
-        } catch (err) {
-            ws.send(JSON.stringify({ id, error: (err && err.message) || 'Failed to generate reply' }));
-        }
-        updateUI('connected');
-    };
-
-    ws.onclose = () => {
-        if (isTabDedicated) {
-            updateUI('connecting');
-            retryTimer = setTimeout(connectBridge, 3000);
-        }
-    };
-
-    ws.onerror = () => {
-        if (ws) ws.close();
-    };
-}
-
-function fillInputBox(editor, text) {
-    editor.focus();
-
-    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-        setter.call(editor, text);
-        editor.dispatchEvent(new Event('input', { bubbles: true }));
-    } else {
-        document.execCommand('selectAll', false, null);
-        const inserted = document.execCommand('insertText', false, text);
-        if (!inserted) {
-            editor.innerText = text;
-            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-        }
+  function sendWs(payload) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch (_) {
+      return false;
     }
-}
+  }
 
-// Send-button labels in the UI languages we know about (matched case-insensitively).
-const SEND_LABEL_RE = /send|envoyer|enviar|senden/i;
-
-function isButtonReady(btn) {
-    return !!btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
-}
-
-function findSendButton() {
-    const bySelector = document.querySelector(provider.sendBtn);
-    if (bySelector) return bySelector;
-    return Array.from(document.querySelectorAll('button[aria-label]'))
-        .find(b => SEND_LABEL_RE.test(b.getAttribute('aria-label'))) || null;
-}
-
-// Copy of a response element without the model's "thinking" panels and UI buttons,
-// so only the actual answer is sent back to the IDE.
-function extractCleanResponse(element) {
-    if (!element) return "";
-    const clone = element.cloneNode(true);
-    const removeSelectors = [
-        '.thinking-process',
-        '.ds-markdown--thought',
-        '[data-testid="thought-content"]',
-        '.thought-container',
-        '.model-thought',
-        'button',
-        '.code-header',
-        '.copy-button'
-    ];
-    for (const sel of removeSelectors) {
-        clone.querySelectorAll(sel).forEach(el => el.remove());
-    }
-    return clone.innerText.trim();
-}
-
-// Above this size, typing the text into the chat box can freeze the tab, so it is uploaded as a .txt file instead.
-const FILE_UPLOAD_THRESHOLD = 20000;
-
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-// The chat UI shows the uploaded file's name in an attachment chip; use that to confirm the upload registered.
-function isFileAttached(token) {
-    return (document.body.innerText || '').includes(token);
-}
-
-// Upload `content` as a .txt file. Tries a file input, then a synthetic paste, then a synthetic drop,
-// one at a time, so the file is never attached twice. Resolves true once the file shows up in the page.
-async function attachAsTxtFile(editor, content, fileName, token) {
-    const file = new File([content], fileName, { type: 'text/plain' });
-    const dt = new DataTransfer();
-    dt.items.add(file);
-
-    const attempts = [
-        () => {
-            const input = document.querySelector('input[type="file"]');
-            if (!input) return;
-            input.files = dt.files;
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-        },
-        () => {
-            editor.focus();
-            editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
-        },
-        () => {
-            editor.focus();
-            editor.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
-        }
-    ];
-
-    for (const attempt of attempts) {
-        try { attempt(); } catch (e) { continue; }
-        for (let i = 0; i < 12; i++) {   // up to 3s for the chip to appear
-            await sleep(250);
-            if (isFileAttached(token)) return true;
-        }
-    }
-    return false;
-}
-
-async function askWebProvider(text) {
-    const editor = document.querySelector(provider.input);
-    if (!editor) return `Error: Input box not found on ${provider.name}. Please open a fresh chat session.`;
-
-    const initialCount = document.querySelectorAll(provider.response).length;
-
-    let uploadedAsFile = false;
-    if (text.length > FILE_UPLOAD_THRESHOLD) {
-        const token = `context_${Math.random().toString(36).slice(2, 6)}`;
-        const fileName = `${token}.txt`;
-        uploadedAsFile = await attachAsTxtFile(editor, text, fileName, token);
-        if (uploadedAsFile) {
-            fillInputBox(editor, `Read the attached file (${fileName}) carefully and execute the "CURRENT TASK TO EXECUTE" section at the bottom of it. Provide complete, production-ready code with exact file paths.`);
-        }
-    }
-    // Small prompt, or the upload did not register: type the text as before.
-    if (!uploadedAsFile) fillInputBox(editor, text);
-
-    // Frameworks (Angular/React) enable the send button a moment after the text lands (~1.5s).
-    // After a file upload the button can stay disabled until the upload finishes, so wait up to ~20s.
-    const maxPolls = uploadedAsFile ? 80 : 6;
-    let sendBtn = null;
-    for (let i = 0; i < maxPolls; i++) {
-        await sleep(250);
-        sendBtn = findSendButton();
-        if (isButtonReady(sendBtn)) break;
-    }
-
-    if (isButtonReady(sendBtn)) {
-        sendBtn.click();
-    } else {
-        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-    }
-
-    return new Promise((resolve) => {
-        let lastText = "";
-        let stableCount = 0;
-        let seconds = 0;
-        const MAX_WAIT_SECONDS = 600;   // heavy reasoning models can be slow
-        const START_WAIT_SECONDS = 35;  // no new response by then = rate limit / captcha / failed send
-
-        const checkInterval = setInterval(() => {
-            seconds++;
-            const responses = document.querySelectorAll(provider.response);
-
-            if (responses.length <= initialCount) {
-                if (seconds > START_WAIT_SECONDS) {
-                    clearInterval(checkInterval);
-                    resolve(`Error: Generation did not start on ${provider.name} after ${START_WAIT_SECONDS} seconds. Check for a rate limit or captcha.`);
-                }
-                return;
-            }
-
-            const isStillStreaming = provider.stopBtn ? document.querySelector(provider.stopBtn) !== null : false;
-            const latestResponse = extractCleanResponse(responses[responses.length - 1]);
-
-            if (!isStillStreaming && latestResponse.length > 0 && latestResponse === lastText) {
-                stableCount++;
-                if (stableCount >= 4) {
-                    clearInterval(checkInterval);
-                    resolve(latestResponse);
-                    return;
-                }
-            } else {
-                lastText = latestResponse;
-                stableCount = 0;
-            }
-
-            if (seconds >= MAX_WAIT_SECONDS) {
-                clearInterval(checkInterval);
-                resolve(latestResponse.length > 0 ? latestResponse : `Error: Generation timed out after ${MAX_WAIT_SECONDS} seconds.`);
-            }
-        }, 1000);
+  function sendRegister() {
+    sendWs({
+      type: "tab:register",
+      tabId: tabId,
+      kind: provider.kind,
+      platform: provider.id,
+      url: window.location.href,
+      title: document.title || provider.name,
+      chatKey: computeChatKey(),
+      isEmptyChat: computeIsEmptyChat(),
+      capabilities: provider.capabilities || {}
     });
-}
+  }
+
+  function sendStatus(statusText) {
+    sendWs({
+      type: "tab:status",
+      tabId: tabId,
+      kind: provider.kind,
+      platform: provider.id,
+      busy: busy,
+      status: statusText || (busy ? "working" : "idle"),
+      url: window.location.href,
+      title: document.title || provider.name,
+      chatKey: computeChatKey(),
+      isEmptyChat: computeIsEmptyChat()
+    });
+  }
+
+  function clearReconnect() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function disconnectWs() {
+    clearReconnect();
+    if (ws) {
+      var old = ws;
+      ws = null;
+      try { old.onclose = null; old.onerror = null; old.onmessage = null; old.close(); } catch (_) {}
+    }
+    if (hud) hud.setState("standby", "Disconnected");
+  }
+
+  function connectWs() {
+    if (!dedicated) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    clearReconnect();
+    if (hud) hud.setState("connecting", "Connecting to Hub");
+
+    try {
+      ws = new WebSocket(HUB_URL);
+    } catch (_) {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = function () {
+      clearReconnect();
+      if (hud) hud.setState(busy ? "working" : "connected", "Connected to Hub");
+      sendRegister();
+    };
+
+    ws.onmessage = function (ev) {
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      handleHubMessage(msg);
+    };
+
+    ws.onerror = function () {
+      if (ws && ws.readyState !== WebSocket.CLOSED) {
+        try { ws.close(); } catch (_) {}
+      }
+    };
+
+    ws.onclose = function () {
+      ws = null;
+      if (dedicated) {
+        if (hud) hud.setState("connecting", "Reconnecting...");
+        scheduleReconnect();
+      } else if (hud) {
+        hud.setState("standby", "Standby");
+      }
+    };
+  }
+
+  function scheduleReconnect() {
+    clearReconnect();
+    if (!dedicated) return;
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      if (dedicated) connectWs();
+    }, RECONNECT_MS);
+  }
+
+  function setDedicated(next) {
+    dedicated = Boolean(next);
+    if (dedicated) connectWs();
+    else disconnectWs();
+  }
+
+  function setComposerValue(el, text) {
+    el.focus();
+    var tag = (el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "INPUT") {
+      var proto = tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      var desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, text);
+      else el.value = text;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    try {
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (document.execCommand("insertText", false, text)) return;
+    } catch (_) {}
+    el.textContent = text;
+    try {
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+    } catch (_) {
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }
+
+  async function attachLargePromptFile(composer, text) {
+    var token = "context_" + Math.random().toString(36).slice(2, 6);
+    var fileName = token + ".txt";
+    try {
+      var dt = new DataTransfer();
+      dt.items.add(new File([text], fileName, { type: "text/plain" }));
+      var attempts = [
+        function () {
+          var fileInput = document.querySelector('input[type="file"]');
+          if (!fileInput) return;
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        },
+        function () {
+          composer.focus();
+          composer.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        },
+        function () {
+          composer.focus();
+          composer.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }
+      ];
+      for (var i = 0; i < attempts.length; i++) {
+        try { attempts[i](); } catch (_) { continue; }
+        for (var p = 0; p < 12; p++) {
+          await sleep(250);
+          if ((document.body.innerText || "").indexOf(token) !== -1) return fileName;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function askWebProvider(msg) {
+    var promptText = String(msg.prompt || msg.text || "");
+    if (!promptText) throw new Error("Empty prompt received.");
+    var sel = provider.selectors || {};
+    var composer = queryVisible(sel.composer);
+    if (!composer) throw new Error("Composer not found for " + provider.name);
+
+    var beforeNodes = getResponseNodes();
+    var prevCount = beforeNodes.length;
+    var prevLastText = prevCount ? PROVIDERS.extractCleanResponse(beforeNodes[prevCount - 1]) : "";
+
+    var uploadedName = null;
+    if (promptText.length > LARGE_PROMPT_CHARS) {
+      uploadedName = await attachLargePromptFile(composer, promptText);
+    }
+    if (uploadedName) {
+      setComposerValue(composer, "Read the attached file (" + uploadedName + ") carefully and execute the CURRENT TASK TO EXECUTE section inside it.");
+    } else {
+      setComposerValue(composer, promptText);
+    }
+
+    var sent = false;
+    var waitUntil = Date.now() + (uploadedName ? 20000 : 5000);
+    while (Date.now() < waitUntil) {
+      var btn = queryVisible(sel.sendBtn);
+      if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+        btn.click();
+        sent = true;
+        break;
+      }
+      await sleep(200);
+    }
+    if (!sent) {
+      var hasComposerText = String((composer.value !== undefined ? composer.value : composer.textContent) || "").trim().length > 0;
+      if (hasComposerText && !queryVisible(sel.stopBtn)) {
+        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+      }
+    }
+
+    var timeoutMs = Math.max(15000, Number(msg.timeoutMs) || 900000);
+    var deadline = Date.now() + timeoutMs;
+    var stableTicks = 0;
+    var lastText = "";
+    var targetEl = null;
+
+    await sleep(600);
+    while (Date.now() < deadline) {
+      var nodes = getResponseNodes();
+      var stopBtn = queryVisible(sel.stopBtn);
+      var streaming = Boolean(stopBtn && !stopBtn.disabled);
+      if (nodes.length > prevCount) {
+        targetEl = nodes[nodes.length - 1];
+      } else if (nodes.length > 0) {
+        var cand = nodes[nodes.length - 1];
+        if (PROVIDERS.extractCleanResponse(cand) !== prevLastText) targetEl = cand;
+      }
+      var curText = targetEl ? PROVIDERS.extractCleanResponse(targetEl) : "";
+      if (!streaming && curText && curText === lastText) {
+        stableTicks += 1;
+        if (stableTicks >= 4) break;
+      } else {
+        stableTicks = 0;
+        lastText = curText;
+      }
+      await sleep(750);
+    }
+
+    if (!targetEl) throw new Error("Timed out waiting for response from " + provider.name);
+    if (msg.extractMedia && typeof PROVIDERS.waitForMediaReady === "function") {
+      await PROVIDERS.waitForMediaReady(targetEl, 8000);
+    }
+    var media = PROVIDERS.extractRichMedia(targetEl);
+    if (msg.extractMedia && media.length && typeof PROVIDERS.hydrateMediaItems === "function") {
+      media = await PROVIDERS.hydrateMediaItems(media, targetEl, { maxImages: 4 });
+    }
+    return {
+      reply: PROVIDERS.extractCleanResponse(targetEl),
+      media: media
+    };
+  }
+
+  async function handleHubMessage(msg) {
+    if (!msg || !msg.type || msg.type === "replaced") return;
+
+    if (msg.type === "pool:snapshot") {
+      if (hud) hud.updatePoolSnapshot(Object.assign({}, msg, { tabId: tabId }));
+      return;
+    }
+    if (msg.type === "schedule:error") {
+      if (hud) hud.showToast(msg.error || "Schedule error", "error");
+      return;
+    }
+    if (msg.type === "check_session") {
+      sendWs({
+        type: "tab:result", id: msg.id, tabId: tabId, ok: true,
+        isEmptyChat: computeIsEmptyChat(), chatKey: computeChatKey(),
+        title: document.title || "", url: window.location.href
+      });
+      return;
+    }
+    if (msg.type === "collect_dom") {
+      try {
+        var snapshot = PROVIDERS.collectPageDom(msg);
+        if (snapshot && Array.isArray(snapshot.media) && snapshot.media.length && typeof PROVIDERS.hydrateMediaItems === "function") {
+          snapshot.media = await PROVIDERS.hydrateMediaItems(snapshot.media, document, { maxImages: 4 });
+        }
+        sendWs({ type: "tab:result", id: msg.id, tabId: tabId, ok: true, snapshot: snapshot });
+      } catch (e) {
+        sendWs({ type: "tab:result", id: msg.id, tabId: tabId, ok: false, error: e.message });
+      }
+      return;
+    }
+    if (msg.type === "workspace_action") {
+      try {
+        var res = PROVIDERS.runWorkspaceAction(provider.id, msg);
+        sendWs({ type: "tab:result", id: msg.id, tabId: tabId, ok: true, workspaceData: res });
+      } catch (e) {
+        sendWs({ type: "tab:result", id: msg.id, tabId: tabId, ok: false, error: e.message });
+      }
+      return;
+    }
+    if (msg.type === "prompt") {
+      busy = true;
+      if (hud) hud.setState("working", "Running prompt");
+      sendStatus("working");
+      try {
+        var out = await askWebProvider(msg);
+        sendWs({
+          type: "tab:result", id: msg.id, tabId: tabId, ok: true,
+          reply: out.reply, media: out.media,
+          chatKey: computeChatKey(), isEmptyChat: computeIsEmptyChat()
+        });
+      } catch (e) {
+        sendWs({ type: "tab:result", id: msg.id, tabId: tabId, ok: false, error: String(e && e.message || e) });
+      } finally {
+        busy = false;
+        if (hud) hud.setState(ws && ws.readyState === WebSocket.OPEN ? "connected" : "standby");
+        sendStatus("idle");
+      }
+    }
+  }
+
+  function requireWsOrToast() {
+    if (ws && ws.readyState === WebSocket.OPEN) return true;
+    if (hud) hud.showToast("Connect this tab to Hub first.", "warn");
+    return false;
+  }
+
+  function ensureHud() {
+    if (!hud) {
+      hud = HUD_MOD.createBridgeHUD({
+        provider: provider,
+        tabId: tabId,
+        onToggleDedicate: function (next) { setDedicated(next); },
+        onCaptureSnapshot: function () {
+          var snap = PROVIDERS.collectPageDom({});
+          if (hud) hud.showToast("Snapshot captured (" + snap.content.length + " chars)", "success");
+        },
+        onToggleAutoConnect: function (next) {
+          autoConnect = Boolean(next);
+          saveAutoConnect(autoConnect);
+          if (autoConnect && !dedicated) setDedicated(true);
+        },
+        onScheduleUpsert: function (schedule) {
+          if (requireWsOrToast()) sendWs({ type: "schedule:upsert", schedule: schedule });
+        },
+        onScheduleDelete: function (id) {
+          if (requireWsOrToast()) sendWs({ type: "schedule:delete", id: id });
+        },
+        onScheduleTrigger: function (id) {
+          if (requireWsOrToast()) sendWs({ type: "schedule:trigger", id: id });
+        }
+      });
+    }
+    if (!hudMounted) {
+      hud.mount();
+      hudMounted = true;
+      hud.setProvider(provider);
+      hud.setAutoConnect(autoConnect);
+    }
+  }
+
+  function syncMountAndRoute(forceCheck) {
+    var href = window.location.href;
+    if (!forceCheck && href === lastHref) return;
+    lastHref = href;
+    var nextProvider = PROVIDERS.detectProvider(window.location);
+    var changedProvider = nextProvider.id !== provider.id || nextProvider.kind !== provider.kind;
+    provider = nextProvider;
+
+    if (provider.shouldAutoMount || forcedCollector) {
+      ensureHud();
+      hud.setProvider(provider);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (changedProvider) sendRegister();
+        else sendStatus(busy ? "working" : "idle");
+      } else if (autoConnect && !dedicated) {
+        setDedicated(true);
+      }
+    } else if (hudMounted) {
+      dedicated = false;
+      disconnectWs();
+      hud.unmount();
+      hudMounted = false;
+    }
+  }
+
+  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+      if (msg && msg.type === "AG_MOUNT_COLLECTOR") {
+        forcedCollector = true;
+        ensureHud();
+        if (hud) hud.showToast("Collector HUD mounted.", "info");
+        if (typeof sendResponse === "function") sendResponse({ ok: true, tabId: tabId });
+      }
+    });
+  }
+
+  window.addEventListener("popstate", function () { syncMountAndRoute(true); });
+  window.addEventListener("hashchange", function () { syncMountAndRoute(true); });
+  setInterval(function () { syncMountAndRoute(false); }, ROUTE_POLL_MS);
+
+  loadAutoConnect(function (enabled) {
+    autoConnect = enabled;
+    syncMountAndRoute(true);
+    if (hudMounted && hud) hud.setAutoConnect(autoConnect);
+    if (autoConnect && (provider.shouldAutoMount || forcedCollector)) {
+      setDedicated(true);
+    }
+  });
+})();

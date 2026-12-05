@@ -1,18 +1,18 @@
 {
   "name": "antigravity-universal-ai-bridge",
-  "version": "2.2.1",
-  "description": "Use the Web AI you already pay for (Gemini, Claude, ChatGPT, DeepSeek) directly inside Antigravity IDE.",
+  "version": "3.0.0",
+  "description": "Multi-agent Web AI & Workspace Bridge (Gemini, Grok, Claude, ChatGPT, DeepSeek, Drive, Gmail) with scheduler for Antigravity IDE.",
   "private": true,
   "type": "commonjs",
   "license": "GPL-3.0-or-later",
   "author": "Eyad <Trignod.ai>",
-  "homepage": "https://github.com/Eyad-Eladawy/antigravity-universal-ai-bridge",
+  "homepage": "https://github.com/sketchsketch942008-star/antigravity-universal-ai-bridge",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Eyad-Eladawy/antigravity-universal-ai-bridge.git"
+    "url": "git+https://github.com/sketchsketch942008-star/antigravity-universal-ai-bridge.git"
   },
   "bugs": {
-    "url": "https://github.com/Eyad-Eladawy/antigravity-universal-ai-bridge/issues"
+    "url": "https://github.com/sketchsketch942008-star/antigravity-universal-ai-bridge/issues"
   },
   "engines": {
     "node": ">=18"
@@ -22,13 +22,17 @@
     "mcp",
     "chrome-extension",
     "gemini",
+    "grok",
     "claude",
     "chatgpt",
     "deepseek",
+    "multi-agent",
+    "scheduler",
     "ai-bridge"
   ],
   "scripts": {
-    "check": "node --check extension/bridge.mjs && node --check extension/content.js && node -e \"JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8'));console.log('manifest ok')\""
+    "check": "node -e \"const fs=require('fs'),cp=require('child_process'),p=require('path');const files=['extension/bridge.mjs',...fs.readdirSync('extension/server').filter(f=>f.endsWith('.mjs')).map(f=>p.join('extension/server',f)),...fs.readdirSync('extension').filter(f=>f.endsWith('.js')).map(f=>p.join('extension',f))];for(const f of files)cp.execFileSync(process.execPath,['--check',f],{stdio:'inherit'});JSON.parse(fs.readFileSync('extension/manifest.json','utf8'));console.log('manifest ok');\"",
+    "test": "node tests/v3-bridge.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
