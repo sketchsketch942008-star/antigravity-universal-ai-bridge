@@ -215,7 +215,7 @@ const TOOLS = [
 ];
 
 const server = new Server(
-    { name: "gemini-web-pro", version: "3.0.0" },
+    { name: "gemini-web-pro", version: "3.1.0" },
     { capabilities: { tools: {} }, instructions: STRICT_OVERRIDE ? MANDATORY_RULE : ON_DEMAND_RULE }
 );
 

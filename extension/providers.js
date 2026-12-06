@@ -638,6 +638,270 @@
     return items;
   }
 
+  function safeQueryAll(selector, root) {
+    if (!selector || typeof document === "undefined") return [];
+    try {
+      return Array.prototype.slice.call((root || document).querySelectorAll(selector));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function isElementDisabled(el) {
+    return Boolean(!el || el.disabled === true || el.getAttribute("aria-disabled") === "true");
+  }
+
+  function queryTarget(selector, allowHiddenFallback) {
+    var nodes = safeQueryAll(selector);
+    var i, el, st;
+    for (i = 0; i < nodes.length; i++) {
+      el = nodes[i];
+      if (isVisible(el) && !isElementDisabled(el)) return el;
+    }
+    if (allowHiddenFallback || (typeof document !== "undefined" && document.hidden)) {
+      for (i = 0; i < nodes.length; i++) {
+        el = nodes[i];
+        if (!el || el.isConnected === false || isElementDisabled(el)) continue;
+        st = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (!st || (st.display !== "none" && st.visibility !== "hidden")) return el;
+      }
+      for (i = 0; i < nodes.length; i++) {
+        el = nodes[i];
+        if (!el || el.isConnected === false) continue;
+        st = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (!st || st.display !== "none") return el;
+      }
+    }
+    return null;
+  }
+
+  function inspectAccountQuota(provider) {
+    var result = {
+      account: "",
+      tier: "",
+      remainingText: "",
+      resetText: "",
+      rateLimited: false,
+      rateLimitReason: "",
+      updatedAt: Date.now()
+    };
+    if (typeof document === "undefined") return result;
+
+    var respNodes = typeof getResponseElements === "function" ? (getResponseElements(provider) || []) : [];
+    var EXCLUDE_SEL = [
+      "#ag-bridge-v3-host",
+      "#ag-bridge-hud",
+      "[data-ag-bridge]",
+      "user-query",
+      "model-response",
+      "message-content",
+      "[data-message-author-role]",
+      "[data-testid='user-message']",
+      "[data-testid*='conversation-turn' i]",
+      ".user-message",
+      ".markdown",
+      ".prose",
+      "[class*='markdown' i]",
+      "textarea",
+      "input",
+      "[contenteditable='true']",
+      "script",
+      "style",
+      "svg"
+    ].join(", ");
+
+    function isExcluded(el) {
+      if (!el || el.isConnected === false || el.hidden) return true;
+      if (el.closest && el.closest(EXCLUDE_SEL)) return true;
+      for (var r = 0; r < respNodes.length; r++) {
+        if (respNodes[r] && respNodes[r].contains && respNodes[r].contains(el)) return true;
+      }
+      if (isVisible(el)) return false;
+      if (!document.hidden) return true;
+      var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      return Boolean(st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0"));
+    }
+
+    function cleanSafeText(el) {
+      if (!el) return "";
+      var clone = el.cloneNode(true);
+      var bad = safeQueryAll(EXCLUDE_SEL, clone);
+      for (var k = 0; k < bad.length; k++) {
+        if (bad[k].parentNode) bad[k].parentNode.removeChild(bad[k]);
+      }
+      return String(clone.textContent || "").replace(/[ \t\u00a0]+/g, " ");
+    }
+
+    function clipText(str, maxLen) {
+      var s = typeof normalizeText === "function" ? normalizeText(str) : String(str || "");
+      s = String(s || "").replace(/\s+/g, " ").trim();
+      return s.length > maxLen ? s.slice(0, maxLen).trim() : s;
+    }
+
+    var acctNodes = safeQueryAll(
+      'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], ' +
+      'a[aria-label*="Google 账号"], button[aria-label*="Google 账号"], ' +
+      'button[aria-label*="Account" i], a[aria-label*="Account" i], ' +
+      '[data-testid*="profile" i], button[aria-label*="Profile" i]'
+    );
+    var emailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+    var i, n, rawAcct, emMatch, cleanedAcct;
+    for (i = 0; i < acctNodes.length; i++) {
+      n = acctNodes[i];
+      if (isExcluded(n)) continue;
+      rawAcct = [n.getAttribute("aria-label") || "", n.getAttribute("title") || "", cleanSafeText(n)].join("\n");
+      emMatch = rawAcct.match(emailRe);
+      if (emMatch) {
+        result.account = clipText(emMatch[0], 64);
+        break;
+      }
+      cleanedAcct = rawAcct
+        .split(/[\r\n]+/)[0]
+        .replace(/^(?:Google\s*Account|Google\s*账号|Google\s*帳戶|Account|Profile)\s*[:：\-–—]?\s*/i, "")
+        .trim();
+      if (cleanedAcct && !/^(?:account|profile|settings|sign\s*in|log\s*in|upgrade|登录|设置)$/i.test(cleanedAcct)) {
+        result.account = clipText(cleanedAcct, 64);
+      }
+    }
+
+    var tierCanon = {
+      supergrok: "SuperGrok",
+      enterprise: "Enterprise",
+      ultra: "Ultra",
+      advanced: "Advanced",
+      team: "Team",
+      plus: "Plus",
+      pro: "Pro",
+      free: "Free"
+    };
+    var tierRe = /\b(SuperGrok|Enterprise|Ultra|Advanced|Team|Plus|Pro|Free)\b/i;
+    var upsellRe = /(?:upgrade|try|get|subscribe|switch\s+to|升级|开通|试用)[^\n]{0,20}\b(SuperGrok|Enterprise|Ultra|Advanced|Team|Plus|Pro)\b/i;
+    var tierNodes = safeQueryAll(
+      'header, nav, aside, [role="banner"], [role="navigation"], ' +
+      '[data-testid*="plan" i], [class*="badge" i], [class*="tier" i], [class*="plan" i]'
+    );
+    var fallbackTier = "";
+    for (i = 0; i < tierNodes.length; i++) {
+      n = tierNodes[i];
+      if (isExcluded(n)) continue;
+      var tLines = cleanSafeText(n).split(/[\r\n]+/);
+      for (var tl = 0; tl < tLines.length; tl++) {
+        var line = tLines[tl].trim();
+        if (!line || line.length > 96) continue;
+        var tm = line.match(tierRe);
+        if (!tm) continue;
+        var canon = tierCanon[tm[1].toLowerCase()] || tm[1];
+        if (!upsellRe.test(line)) {
+          result.tier = canon;
+          break;
+        } else if (!fallbackTier) {
+          fallbackTier = canon;
+        }
+      }
+      if (result.tier) break;
+    }
+    if (!result.tier && fallbackTier) result.tier = fallbackTier;
+
+    var remPatterns = [
+      /\b\d[\d,]*\s*(?:AI\s*)?(?:credits?|points?|msgs?|messages?|prompts?|requests?)\b/i,
+      /\d+\s*\/\s*\d+\s*(?:credits?|msgs?|messages?|次|条)?/i,
+      /(?:剩余|可用|额度|积分)[^\n]{0,16}\d[\d,]*/
+    ];
+    var resetPatterns = [
+      /(?:resets?|renews?|available again)\s+(?:at|in|on)\s+[^\n.]{2,32}/i,
+      /(?:将于|将在)[^\n。]{2,24}(?:重置|恢复)/
+    ];
+    var usageNodes = safeQueryAll(
+      'header, nav, aside, footer, form, [role="banner"], [role="status"], [role="alert"], [aria-live], ' +
+      '[class*="usage" i], [class*="quota" i], [class*="credit" i], [class*="limit" i], [class*="banner" i]'
+    );
+    for (i = 0; i < usageNodes.length; i++) {
+      n = usageNodes[i];
+      if (isExcluded(n)) continue;
+      var uText = cleanSafeText(n);
+      if (!uText) continue;
+      if (!result.remainingText) {
+        for (var rp = 0; rp < remPatterns.length; rp++) {
+          var rm = uText.match(remPatterns[rp]);
+          if (rm) {
+            result.remainingText = clipText(rm[0], 64);
+            break;
+          }
+        }
+      }
+      if (!result.resetText) {
+        for (var xp = 0; xp < resetPatterns.length; xp++) {
+          var xm = uText.match(resetPatterns[xp]);
+          if (xm) {
+            result.resetText = clipText(xm[0], 48);
+            break;
+          }
+        }
+      }
+      if (result.remainingText && result.resetText) break;
+    }
+
+    var rlRe = /(?:rate\s*limit|too\s+many\s+requests|message\s+limit|usage\s+limit|quota\s+exceeded|reached\s+your\s+limit|limit\s+reached|out\s+of\s+credits|try\s+again\s+later|额度已用完|已达上限|达到上限|请求过于频繁|超出配额|稍后再试)/i;
+    var alertNodes = safeQueryAll(
+      '[role="alert"], [role="status"], [aria-live], .toast, ' +
+      '[class*="banner" i], [class*="limit" i], [class*="error" i], form, footer'
+    );
+    for (i = 0; i < alertNodes.length; i++) {
+      n = alertNodes[i];
+      if (isExcluded(n)) continue;
+      var aLines = cleanSafeText(n).split(/[\r\n]+/);
+      for (var al = 0; al < aLines.length; al++) {
+        var aLine = aLines[al].trim();
+        if (aLine && rlRe.test(aLine)) {
+          result.rateLimited = true;
+          result.rateLimitReason = clipText(aLine, 80);
+          break;
+        }
+      }
+      if (result.rateLimited) break;
+    }
+
+    return result;
+  }
+
+  function hasPromptFingerprint(provider, fingerprint) {
+    var normFp = typeof normalizeText === "function" ? normalizeText(fingerprint) : String(fingerprint || "");
+    normFp = String(normFp || "").replace(/\s+/g, " ").trim().toLowerCase();
+    var compactFp = normFp.replace(/\s+/g, "");
+    if (compactFp.length < 12) return false;
+
+    var rawNodes = safeQueryAll(
+      'user-query, .query-text, [data-message-author-role="user"], [data-testid="user-message"], .items-end, .user-message'
+    );
+    var distinct = [];
+    for (var i = 0; i < rawNodes.length; i++) {
+      var cand = rawNodes[i];
+      if (!cand) continue;
+      var nested = false;
+      for (var j = 0; j < distinct.length; j++) {
+        if (distinct[j].contains && distinct[j].contains(cand)) {
+          nested = true;
+          break;
+        }
+      }
+      if (!nested) distinct.push(cand);
+    }
+
+    var start = Math.max(0, distinct.length - 3);
+    for (var k = distinct.length - 1; k >= start; k--) {
+      var rawTxt = distinct[k].innerText || distinct[k].textContent || "";
+      var normMsg = String(typeof normalizeText === "function" ? normalizeText(rawTxt) : rawTxt)
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      if (!normMsg) continue;
+      if (normMsg.indexOf(normFp) !== -1 || normMsg.replace(/\s+/g, "").indexOf(compactFp) !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   global.__AG_BRIDGE_PROVIDERS__ = {
     detectProvider: detectProvider,
     getResponseElements: getResponseElements,
@@ -646,6 +910,9 @@
     waitForMediaReady: waitForMediaReady,
     hydrateMediaItems: hydrateMediaItems,
     collectPageDom: collectPageDom,
-    runWorkspaceAction: runWorkspaceAction
+    runWorkspaceAction: runWorkspaceAction,
+    queryTarget: queryTarget,
+    inspectAccountQuota: inspectAccountQuota,
+    hasPromptFingerprint: hasPromptFingerprint
   };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -2,7 +2,7 @@
 
 <img src="assets/mascot.png" alt="Antigravity Universal AI Bridge mascot" width="380">
 
-# Antigravity Universal AI Bridge (v3.0.0)
+# Antigravity Universal AI Bridge (v3.1.0)
 
 **Multi-agent Web AI, Workspace, Page Collector, and Scheduler Bridge for Antigravity IDE.**
 
@@ -10,7 +10,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 [![CI](https://github.com/sketchsketch942008-star/antigravity-universal-ai-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/sketchsketch942008-star/antigravity-universal-ai-bridge/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-3.0.0-informational.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-3.1.0-informational.svg)](package.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](package.json)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
@@ -41,6 +41,7 @@ Compared with upstream `v2.2.1` (single-process, single-tab), `v3.0.0` re-archit
 | **Generated media & large prompts** | Text-only extraction | `extractMedia` hydrates generated images in-page and saves files to `~/.gemini/antigravity-bridge-v3/media/` returning `localPath`; prompts `>20k` chars upload automatically as `.txt` attachments |
 | **Page collector & scheduler** | Not available | MV3 `background.js` coordinator snapshots any open `http(s)` tab to `snapshots/` (with optional AI pipe), plus persistent task scheduling in `schedules.json` |
 | **Security & `GEMINI.md` behavior** | Unauthenticated localhost socket; unconditional `~/.gemini/GEMINI.md` write | Timing-safe 64-hex `hub.token` auth (`x-bridge-token`), strict browser `Origin` allowlist, 30-min idle Hub exit, and opt-in rule injection (`BRIDGE_STRICT_OVERRIDE=1`, off by default) |
+| **Account/Quota HUD & Resilience (`v3.1.0`)** | Foreground-only delivery; manual recovery on stuck tabs | Read-only account/tier/quota & rate-limit HUD + `pool_status` telemetry (avoids rate-limited tabs); minimized/background delivery (`autoDiscardable: false`, keepalive port, 60s heartbeat tolerance, `MutationObserver`, unfocused paste/input fallback); staged timeouts (20s delivery / 60s first-token) with auto-reload, auto-reconnect, idempotent dedup, and 2-retry pool failover |
 
 ## Architecture
 
@@ -167,6 +168,11 @@ Configure these in the `"env"` block of `mcp_config.json` or in your shell envir
 | `BRIDGE_LOG_FILE` | *(unset)* | Optional file path to append diagnostic logs from `bridge.mjs` and `hub-daemon.mjs`. |
 | `BRIDGE_NO_WATCHDOG` | `0` | Set to `1` to disable parent-process watchdog polling in `bridge.mjs`. |
 | `BRIDGE_NO_IDLE_EXIT` | `0` | Set to `1` to prevent `hub-daemon.mjs` from shutting down automatically after 30 minutes with zero connected clients and zero active schedules. |
+| `BRIDGE_DELIVERY_CONFIRM_MS` | `20000` | Max milliseconds to confirm prompt submission before triggering auto-reload recovery. |
+| `BRIDGE_FIRST_TOKEN_MS` | `60000` | Max milliseconds to wait for generation start / first token after submission before triggering recovery. |
+| `BRIDGE_MAX_RELOAD_RETRIES` | `2` | Maximum automatic tab reloads per stuck tab before failing over to another idle tab in the pool. |
+| `BRIDGE_RELOAD_WAIT_MS` | `30000` | Max milliseconds to wait for a reloaded tab to auto-reconnect back into the Hub. |
+| `BRIDGE_HEARTBEAT_MS` / `BRIDGE_HEARTBEAT_MISSES` | `20000` / `3` | WebSocket heartbeat interval and consecutive missed pongs allowed (default 60s tolerance for minimized/throttled windows). |
 
 ## Troubleshooting
 
@@ -191,7 +197,7 @@ Verify JavaScript syntax across all ESM server modules, extension scripts, and `
 npm run check
 ```
 
-Run the automated `v3.0.0` integration and unit test suite (`7/7` tests covering Hub token auth, origin filtering, multi-tab pool routing, `sessionKey` affinity, dead-tab failover, media hydration, context delta caching, and task scheduling):
+Run the automated `v3.1.0` integration and unit test suite (`11/11` tests covering Hub token auth, origin filtering, multi-tab pool routing, `sessionKey` affinity, dead-tab failover, media hydration, context delta caching, task scheduling, account/quota rate-limit routing, auto-reload recovery, idempotent dedup, and pool failover):
 
 ```bash
 npm test

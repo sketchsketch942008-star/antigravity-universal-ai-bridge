@@ -21,9 +21,25 @@
   var busy = false;
   var ws = null;
   var reconnectTimer = null;
+  var KEEPALIVE_PORT = "ag-bridge-keepalive";
+  var KEEPALIVE_PING_MS = 20000;
+  var QUOTA_REFRESH_MS = 30000;
+  var USER_MSG_SEL = 'user-query, .query-text, [data-message-author-role="user"], [data-testid="user-message"], .items-end, .user-message';
+
   var lastHref = window.location.href;
   var hud = null;
   var hudMounted = false;
+  var chromeTabId = null;
+  var keepalivePort = null;
+  var keepaliveTimer = null;
+  var quotaTimer = null;
+  var sessionCalls = 0;
+  var todayCalls = 0;
+  var latestQuota = null;
+
+  function persistTabId(id) {
+    try { sessionStorage.setItem("__ag_bridge_tab_id__", String(id)); } catch (_) {}
+  }
 
   function getOrCreateTabId() {
     var key = "__ag_bridge_tab_id__";
@@ -89,6 +105,30 @@
     return nodes[0] || null;
   }
 
+  function queryTarget(selector) {
+    if (!selector) return null;
+    if (PROVIDERS && typeof PROVIDERS.queryTarget === "function") {
+      return PROVIDERS.queryTarget(selector, true);
+    }
+    return queryVisible(selector);
+  }
+
+  function isStopActive(selector) {
+    var btn = queryTarget(selector);
+    if (!btn || btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
+    var st = window.getComputedStyle ? window.getComputedStyle(btn) : null;
+    if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+    return true;
+  }
+
+  function getUserMessageCount() {
+    try {
+      return document.querySelectorAll(USER_MSG_SEL).length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   function getResponseNodes() {
     if (PROVIDERS && typeof PROVIDERS.getResponseElements === "function") {
       return PROVIDERS.getResponseElements(provider);
@@ -105,6 +145,91 @@
     return getResponseNodes().length === 0;
   }
 
+  function formatYyyyMmDd() {
+    var d = new Date();
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    return d.getFullYear() + "-" + (m < 10 ? "0" : "") + m + "-" + (day < 10 ? "0" : "") + day;
+  }
+
+  function dailyCallsKey(acct) {
+    return "ag_calls:" + formatYyyyMmDd() + ":" + window.location.origin + ":" + (acct || "default");
+  }
+
+  function snapshotQuotaSync() {
+    var raw = (PROVIDERS && typeof PROVIDERS.inspectAccountQuota === "function")
+      ? PROVIDERS.inspectAccountQuota(provider)
+      : {};
+    var acct = (raw && raw.account) || (latestQuota && latestQuota.account) || "";
+    var tier = (raw && raw.tier) || (latestQuota && latestQuota.tier) || "";
+    return {
+      account: acct,
+      tier: tier,
+      remainingText: (raw && raw.remainingText) || "",
+      resetText: (raw && raw.resetText) || "",
+      rateLimited: Boolean(raw && raw.rateLimited),
+      rateLimitReason: (raw && raw.rateLimitReason) || "",
+      todayCalls: todayCalls,
+      sessionCalls: sessionCalls,
+      updatedAt: (raw && raw.updatedAt) || Date.now()
+    };
+  }
+
+  function refreshAccountQuota(pushStatus) {
+    return new Promise(function (resolve) {
+      var base = snapshotQuotaSync();
+      var key = dailyCallsKey(base.account);
+      function finalize(storedToday) {
+        if (typeof storedToday === "number" && isFinite(storedToday)) {
+          todayCalls = Math.max(0, storedToday);
+        }
+        base.todayCalls = todayCalls;
+        base.sessionCalls = sessionCalls;
+        latestQuota = base;
+        if (hud && typeof hud.setAccountQuota === "function") {
+          hud.setAccountQuota(latestQuota);
+        }
+        if (pushStatus && ws && ws.readyState === WebSocket.OPEN) {
+          sendStatus(busy ? "working" : "idle");
+        }
+        resolve(latestQuota);
+      }
+      try {
+        if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+          chrome.storage.local.get([key], function (res) {
+            finalize(Number(res && res[key]) || 0);
+          });
+          return;
+        }
+      } catch (_) {}
+      finalize(todayCalls);
+    });
+  }
+
+  function recordSuccessfulCall() {
+    sessionCalls += 1;
+    return new Promise(function (resolve) {
+      var snap = snapshotQuotaSync();
+      var key = dailyCallsKey(snap.account);
+      try {
+        if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+          chrome.storage.local.get([key], function (res) {
+            var nextCount = Math.max(0, Number(res && res[key]) || 0) + 1;
+            todayCalls = nextCount;
+            var data = {};
+            data[key] = nextCount;
+            chrome.storage.local.set(data, function () {
+              refreshAccountQuota(false).then(resolve);
+            });
+          });
+          return;
+        }
+      } catch (_) {}
+      todayCalls += 1;
+      refreshAccountQuota(false).then(resolve);
+    });
+  }
+
   function sendWs(payload) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
@@ -116,23 +241,28 @@
   }
 
   function sendRegister() {
+    if (!latestQuota) latestQuota = snapshotQuotaSync();
     sendWs({
       type: "tab:register",
       tabId: tabId,
+      chromeTabId: chromeTabId,
       kind: provider.kind,
       platform: provider.id,
       url: window.location.href,
       title: document.title || provider.name,
       chatKey: computeChatKey(),
       isEmptyChat: computeIsEmptyChat(),
-      capabilities: provider.capabilities || {}
+      capabilities: provider.capabilities || {},
+      accountQuota: latestQuota
     });
+    refreshAccountQuota(true);
   }
 
   function sendStatus(statusText) {
     sendWs({
       type: "tab:status",
       tabId: tabId,
+      chromeTabId: chromeTabId,
       kind: provider.kind,
       platform: provider.id,
       busy: busy,
@@ -140,7 +270,8 @@
       url: window.location.href,
       title: document.title || provider.name,
       chatKey: computeChatKey(),
-      isEmptyChat: computeIsEmptyChat()
+      isEmptyChat: computeIsEmptyChat(),
+      accountQuota: latestQuota
     });
   }
 
@@ -212,14 +343,110 @@
     }, RECONNECT_MS);
   }
 
+  function notifyBackgroundDedicated(isDed) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+        chrome.runtime.sendMessage(
+          { type: "AG_SET_TAB_DEDICATED", dedicated: Boolean(isDed), bridgeTabId: tabId },
+          function (res) {
+            if (chrome.runtime && chrome.runtime.lastError) return;
+            if (res && res.chromeTabId != null) chromeTabId = res.chromeTabId;
+          }
+        );
+      }
+    } catch (_) {}
+  }
+
+  function stopKeepalivePort() {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    if (keepalivePort) {
+      var p = keepalivePort;
+      keepalivePort = null;
+      try { p.disconnect(); } catch (_) {}
+    }
+  }
+
+  function startKeepalivePort() {
+    if (!dedicated || keepalivePort) return;
+    if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.connect !== "function") return;
+    try {
+      var port = chrome.runtime.connect({ name: KEEPALIVE_PORT });
+      keepalivePort = port;
+      port.onMessage.addListener(function (m) {
+        if (m && m.type === "pong" && dedicated && (!ws || ws.readyState === WebSocket.CLOSED)) {
+          connectWs();
+        }
+      });
+      port.onDisconnect.addListener(function () {
+        if (keepalivePort === port) keepalivePort = null;
+        if (keepaliveTimer) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
+        if (dedicated) {
+          setTimeout(function () {
+            if (dedicated) startKeepalivePort();
+          }, 2000);
+        }
+      });
+      if (keepaliveTimer) clearInterval(keepaliveTimer);
+      keepaliveTimer = setInterval(function () {
+        if (!dedicated || !keepalivePort) return;
+        try { keepalivePort.postMessage({ type: "ping", tabId: tabId, ts: Date.now() }); } catch (_) {}
+      }, KEEPALIVE_PING_MS);
+      try { port.postMessage({ type: "ping", tabId: tabId, ts: Date.now() }); } catch (_) {}
+    } catch (_) {}
+  }
+
+  function stopQuotaTimer() {
+    if (quotaTimer) {
+      clearInterval(quotaTimer);
+      quotaTimer = null;
+    }
+  }
+
+  function startQuotaTimer() {
+    if (quotaTimer) return;
+    quotaTimer = setInterval(function () {
+      if (dedicated) refreshAccountQuota(true);
+    }, QUOTA_REFRESH_MS);
+  }
+
   function setDedicated(next) {
     dedicated = Boolean(next);
-    if (dedicated) connectWs();
-    else disconnectWs();
+    notifyBackgroundDedicated(dedicated);
+    if (dedicated) {
+      startKeepalivePort();
+      startQuotaTimer();
+      refreshAccountQuota(false);
+      connectWs();
+    } else {
+      stopKeepalivePort();
+      stopQuotaTimer();
+      disconnectWs();
+    }
+  }
+
+  function getComposerText(el) {
+    if (!el) return "";
+    var tag = (el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || tag === "INPUT") return String(el.value || "");
+    return String(el.innerText || el.textContent || "");
+  }
+
+  function hasInsertedContent(el, text) {
+    var cur = String(el.innerText || el.textContent || "").trim();
+    var minLen = Math.min(text.length, 16);
+    if (cur.length < minLen) return false;
+    var probe = String(text || "").replace(/\s+/g, " ").trim().slice(0, 20);
+    return !probe || cur.replace(/\s+/g, " ").indexOf(probe) !== -1;
   }
 
   function setComposerValue(el, text) {
-    el.focus();
+    try { el.focus(); } catch (_) {}
     var tag = (el.tagName || "").toUpperCase();
     if (tag === "TEXTAREA" || tag === "INPUT") {
       var proto = tag === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -236,7 +463,19 @@
       range.selectNodeContents(el);
       sel.removeAllRanges();
       sel.addRange(range);
-      if (document.execCommand("insertText", false, text)) return;
+      document.execCommand("insertText", false, text);
+    } catch (_) {}
+    if (hasInsertedContent(el, text)) return;
+
+    try {
+      var dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+    } catch (_) {}
+    if (hasInsertedContent(el, text)) return;
+
+    try {
+      el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: text }));
     } catch (_) {}
     el.textContent = text;
     try {
@@ -244,6 +483,7 @@
     } catch (_) {
       el.dispatchEvent(new Event("input", { bubbles: true }));
     }
+    el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   async function attachLargePromptFile(composer, text) {
@@ -260,11 +500,11 @@
           fileInput.dispatchEvent(new Event("change", { bubbles: true }));
         },
         function () {
-          composer.focus();
+          try { composer.focus(); } catch (_) {}
           composer.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
         },
         function () {
-          composer.focus();
+          try { composer.focus(); } catch (_) {}
           composer.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
         }
       ];
@@ -272,20 +512,53 @@
         try { attempts[i](); } catch (_) { continue; }
         for (var p = 0; p < 12; p++) {
           await sleep(250);
-          if ((document.body.innerText || "").indexOf(token) !== -1) return fileName;
+          var bodyTxt = (document.body ? (document.body.innerText || "") + "\n" + (document.body.textContent || "") : "");
+          if (bodyTxt.indexOf(token) !== -1) return fileName;
         }
       }
     } catch (_) {}
     return null;
   }
 
+  function waitStage(obsState, checkFn, maxWaitMs, pollMs) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var deadline = Date.now() + maxWaitMs;
+      var timer = null;
+      function finish(val) {
+        if (done) return;
+        done = true;
+        if (timer) { clearInterval(timer); timer = null; }
+        obsState.onMutate = null;
+        resolve(val);
+      }
+      function evaluate() {
+        if (done) return;
+        try {
+          var hit = checkFn();
+          if (hit) { finish(hit); return; }
+        } catch (_) {}
+        if (Date.now() >= deadline) finish(null);
+      }
+      obsState.onMutate = evaluate;
+      evaluate();
+      if (!done) timer = setInterval(evaluate, pollMs);
+    });
+  }
+
   async function askWebProvider(msg) {
     var promptText = String(msg.prompt || msg.text || "");
     if (!promptText) throw new Error("Empty prompt received.");
+    var deliveryConfirmMs = Math.max(3000, Number(msg.deliveryConfirmMs) || 20000);
+    var firstTokenMs = Math.max(5000, Number(msg.firstTokenMs) || 60000);
+    var timeoutMs = Math.max(15000, Number(msg.timeoutMs) || 900000);
+    var startAt = Date.now();
+
     var sel = provider.selectors || {};
-    var composer = queryVisible(sel.composer);
+    var composer = queryTarget(sel.composer);
     if (!composer) throw new Error("Composer not found for " + provider.name);
 
+    var beforeUserCount = getUserMessageCount();
     var beforeNodes = getResponseNodes();
     var prevCount = beforeNodes.length;
     var prevLastText = prevCount ? PROVIDERS.extractCleanResponse(beforeNodes[prevCount - 1]) : "";
@@ -294,16 +567,18 @@
     if (promptText.length > LARGE_PROMPT_CHARS) {
       uploadedName = await attachLargePromptFile(composer, promptText);
     }
-    if (uploadedName) {
-      setComposerValue(composer, "Read the attached file (" + uploadedName + ") carefully and execute the CURRENT TASK TO EXECUTE section inside it.");
-    } else {
-      setComposerValue(composer, promptText);
-    }
+    var insertedText = uploadedName
+      ? ("Read the attached file (" + uploadedName + ") carefully and execute the CURRENT TASK TO EXECUTE section inside it.")
+      : promptText;
+    composer = queryTarget(sel.composer) || composer;
+    setComposerValue(composer, insertedText);
+    var insertedLen = Math.max(1, insertedText.trim().length);
+    var fp = String(msg.promptFingerprint || "").trim() || insertedText.replace(/\s+/g, " ").trim().slice(0, 96);
 
     var sent = false;
     var waitUntil = Date.now() + (uploadedName ? 20000 : 5000);
     while (Date.now() < waitUntil) {
-      var btn = queryVisible(sel.sendBtn);
+      var btn = queryTarget(sel.sendBtn);
       if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
         btn.click();
         sent = true;
@@ -312,40 +587,116 @@
       await sleep(200);
     }
     if (!sent) {
-      var hasComposerText = String((composer.value !== undefined ? composer.value : composer.textContent) || "").trim().length > 0;
-      if (hasComposerText && !queryVisible(sel.stopBtn)) {
-        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+      var curComp = (composer && composer.isConnected) ? composer : queryTarget(sel.composer);
+      var hasComposerText = getComposerText(curComp).trim().length > 0;
+      if (hasComposerText && !isStopActive(sel.stopBtn)) {
+        (curComp || composer).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
       }
     }
 
-    var timeoutMs = Math.max(15000, Number(msg.timeoutMs) || 900000);
-    var deadline = Date.now() + timeoutMs;
-    var stableTicks = 0;
-    var lastText = "";
+    var obsState = { onMutate: null };
+    var observer = null;
     var targetEl = null;
 
-    await sleep(600);
-    while (Date.now() < deadline) {
+    function detectChangedResponse() {
       var nodes = getResponseNodes();
-      var stopBtn = queryVisible(sel.stopBtn);
-      var streaming = Boolean(stopBtn && !stopBtn.disabled);
-      if (nodes.length > prevCount) {
-        targetEl = nodes[nodes.length - 1];
-      } else if (nodes.length > 0) {
+      if (nodes.length > prevCount) return nodes[nodes.length - 1];
+      if (nodes.length > 0) {
         var cand = nodes[nodes.length - 1];
-        if (PROVIDERS.extractCleanResponse(cand) !== prevLastText) targetEl = cand;
+        if (PROVIDERS.extractCleanResponse(cand) !== prevLastText) return cand;
       }
-      var curText = targetEl ? PROVIDERS.extractCleanResponse(targetEl) : "";
-      if (!streaming && curText && curText === lastText) {
-        stableTicks += 1;
-        if (stableTicks >= 4) break;
-      } else {
-        stableTicks = 0;
-        lastText = curText;
-      }
-      await sleep(750);
+      return null;
     }
 
+    if (typeof MutationObserver !== "undefined" && (document.body || document.documentElement)) {
+      observer = new MutationObserver(function () {
+        if (typeof obsState.onMutate === "function") obsState.onMutate();
+      });
+      observer.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true
+      });
+    }
+
+    try {
+      var delivered = await waitStage(obsState, function () {
+        var activeComp = (composer && composer.isConnected) ? composer : queryTarget(sel.composer);
+        var compLen = getComposerText(activeComp).trim().length;
+        if (compLen === 0 || compLen < insertedLen * 0.2) return true;
+        if (isStopActive(sel.stopBtn)) return true;
+        if (detectChangedResponse()) return true;
+        if (getUserMessageCount() > beforeUserCount) return true;
+        if (fp && typeof PROVIDERS.hasPromptFingerprint === "function" && PROVIDERS.hasPromptFingerprint(provider, fp)) return true;
+        if (uploadedName && typeof PROVIDERS.hasPromptFingerprint === "function" && PROVIDERS.hasPromptFingerprint(provider, uploadedName)) return true;
+        return false;
+      }, deliveryConfirmMs, 250);
+
+      if (!delivered) {
+        var delivErr = new Error("Prompt delivery not confirmed within " + deliveryConfirmMs + "ms");
+        delivErr.code = "DELIVERY_TIMEOUT";
+        throw delivErr;
+      }
+
+      var gotFirstToken = await waitStage(obsState, function () {
+        if (isStopActive(sel.stopBtn)) return true;
+        var changed = detectChangedResponse();
+        if (changed) { targetEl = changed; return true; }
+        return false;
+      }, firstTokenMs, 400);
+
+      if (!gotFirstToken) {
+        var ftErr = new Error("First token not received within " + firstTokenMs + "ms from " + provider.name);
+        ftErr.code = "FIRST_TOKEN_TIMEOUT";
+        throw ftErr;
+      }
+
+      var deadline = startAt + timeoutMs;
+      var stableTicks = 0;
+      var lastText = "";
+      var lastTickAt = 0;
+
+      await new Promise(function (resolve) {
+        var finished = false;
+        var pollTimer = null;
+        function doneCompletion() {
+          if (finished) return;
+          finished = true;
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          obsState.onMutate = null;
+          resolve();
+        }
+        function sample(fromObserver) {
+          if (finished) return;
+          var now = Date.now();
+          if (now >= deadline) { doneCompletion(); return; }
+          var changed = detectChangedResponse();
+          if (changed) targetEl = changed;
+          var streaming = isStopActive(sel.stopBtn);
+          var curText = targetEl ? PROVIDERS.extractCleanResponse(targetEl) : "";
+          if (streaming || !curText || curText !== lastText) {
+            stableTicks = 0;
+            lastText = curText;
+            lastTickAt = now;
+            return;
+          }
+          if (fromObserver && now - lastTickAt < 450) return;
+          lastTickAt = now;
+          stableTicks += 1;
+          if (stableTicks >= 3) doneCompletion();
+        }
+        obsState.onMutate = function () { sample(true); };
+        pollTimer = setInterval(function () { sample(false); }, 600);
+        sample(false);
+      });
+    } finally {
+      if (observer) {
+        try { observer.disconnect(); } catch (_) {}
+      }
+    }
+
+    if (!targetEl) targetEl = detectChangedResponse();
     if (!targetEl) throw new Error("Timed out waiting for response from " + provider.name);
     if (msg.extractMedia && typeof PROVIDERS.waitForMediaReady === "function") {
       await PROVIDERS.waitForMediaReady(targetEl, 8000);
@@ -372,11 +723,34 @@
       return;
     }
     if (msg.type === "check_session") {
-      sendWs({
-        type: "tab:result", id: msg.id, tabId: tabId, ok: true,
-        isEmptyChat: computeIsEmptyChat(), chatKey: computeChatKey(),
-        title: document.title || "", url: window.location.href
-      });
+      await refreshAccountQuota(false);
+      var csNodes = getResponseNodes();
+      var csSel = provider.selectors || {};
+      var csStop = queryTarget(csSel.stopBtn);
+      var csStreaming = Boolean(csStop && !csStop.disabled && isStopActive(csSel.stopBtn));
+      var hasPrompt = Boolean(
+        msg.promptFingerprint &&
+        PROVIDERS.hasPromptFingerprint &&
+        PROVIDERS.hasPromptFingerprint(provider, msg.promptFingerprint)
+      );
+      var csRes = {
+        type: "tab:result",
+        id: msg.id,
+        tabId: tabId,
+        ok: true,
+        isEmptyChat: csNodes.length === 0,
+        chatKey: computeChatKey(),
+        title: document.title || "",
+        url: window.location.href,
+        hasPrompt: hasPrompt,
+        streaming: csStreaming,
+        accountQuota: latestQuota,
+        chromeTabId: chromeTabId
+      };
+      if (hasPrompt && !csStreaming && csNodes.length > 0) {
+        csRes.lastReply = PROVIDERS.extractCleanResponse(csNodes[csNodes.length - 1]);
+      }
+      sendWs(csRes);
       return;
     }
     if (msg.type === "collect_dom") {
@@ -406,13 +780,26 @@
       sendStatus("working");
       try {
         var out = await askWebProvider(msg);
+        await recordSuccessfulCall();
         sendWs({
           type: "tab:result", id: msg.id, tabId: tabId, ok: true,
           reply: out.reply, media: out.media,
-          chatKey: computeChatKey(), isEmptyChat: computeIsEmptyChat()
+          chatKey: computeChatKey(), isEmptyChat: computeIsEmptyChat(),
+          accountQuota: latestQuota, chromeTabId: chromeTabId
         });
       } catch (e) {
-        sendWs({ type: "tab:result", id: msg.id, tabId: tabId, ok: false, error: String(e && e.message || e) });
+        await refreshAccountQuota(false);
+        sendWs({
+          type: "tab:result",
+          id: msg.id,
+          tabId: tabId,
+          ok: false,
+          error: String(e && e.message || e),
+          errorCode: (e && e.code) || "",
+          rateLimited: Boolean(latestQuota && latestQuota.rateLimited),
+          accountQuota: latestQuota,
+          chromeTabId: chromeTabId
+        });
       } finally {
         busy = false;
         if (hud) hud.setState(ws && ws.readyState === WebSocket.OPEN ? "connected" : "standby");
@@ -432,7 +819,18 @@
       hud = HUD_MOD.createBridgeHUD({
         provider: provider,
         tabId: tabId,
+        accountQuota: latestQuota,
         onToggleDedicate: function (next) { setDedicated(next); },
+        onRefreshQuota: function () {
+          refreshAccountQuota(true).then(function (q) {
+            if (hud) {
+              hud.showToast(
+                q && q.rateLimited ? ("Rate limit active: " + (q.rateLimitReason || "check tab")) : "Account & quota refreshed.",
+                q && q.rateLimited ? "warn" : "info"
+              );
+            }
+          });
+        },
         onCaptureSnapshot: function () {
           var snap = PROVIDERS.collectPageDom({});
           if (hud) hud.showToast("Snapshot captured (" + snap.content.length + " chars)", "success");
@@ -458,6 +856,9 @@
       hudMounted = true;
       hud.setProvider(provider);
       hud.setAutoConnect(autoConnect);
+      if (latestQuota && typeof hud.setAccountQuota === "function") {
+        hud.setAccountQuota(latestQuota);
+      }
     }
   }
 
@@ -472,6 +873,7 @@
     if (provider.shouldAutoMount || forcedCollector) {
       ensureHud();
       hud.setProvider(provider);
+      refreshAccountQuota(false);
       if (ws && ws.readyState === WebSocket.OPEN) {
         if (changedProvider) sendRegister();
         else sendStatus(busy ? "working" : "idle");
@@ -479,20 +881,51 @@
         setDedicated(true);
       }
     } else if (hudMounted) {
-      dedicated = false;
-      disconnectWs();
+      setDedicated(false);
       hud.unmount();
       hudMounted = false;
     }
   }
 
+  function queryInitialTabState(cb) {
+    var settled = false;
+    function done(res) {
+      if (settled) return;
+      settled = true;
+      cb(res || null);
+    }
+    var timer = setTimeout(function () { done(null); }, 800);
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.sendMessage === "function") {
+        chrome.runtime.sendMessage({ type: "AG_GET_TAB_STATE" }, function (res) {
+          clearTimeout(timer);
+          if (chrome.runtime && chrome.runtime.lastError) { done(null); return; }
+          done(res || null);
+        });
+        return;
+      }
+    } catch (_) {}
+    clearTimeout(timer);
+    done(null);
+  }
+
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
-      if (msg && msg.type === "AG_MOUNT_COLLECTOR") {
+      if (!msg || !msg.type) return;
+      if (msg.type === "AG_MOUNT_COLLECTOR") {
         forcedCollector = true;
         ensureHud();
         if (hud) hud.showToast("Collector HUD mounted.", "info");
         if (typeof sendResponse === "function") sendResponse({ ok: true, tabId: tabId });
+        return;
+      }
+      if (msg.type === "AG_KEEPALIVE_WAKE") {
+        if (dedicated) {
+          startKeepalivePort();
+          connectWs();
+          refreshAccountQuota(true);
+        }
+        if (typeof sendResponse === "function") sendResponse({ ok: true, tabId: tabId, dedicated: dedicated });
       }
     });
   }
@@ -501,12 +934,28 @@
   window.addEventListener("hashchange", function () { syncMountAndRoute(true); });
   setInterval(function () { syncMountAndRoute(false); }, ROUTE_POLL_MS);
 
-  loadAutoConnect(function (enabled) {
-    autoConnect = enabled;
-    syncMountAndRoute(true);
-    if (hudMounted && hud) hud.setAutoConnect(autoConnect);
-    if (autoConnect && (provider.shouldAutoMount || forcedCollector)) {
-      setDedicated(true);
+  queryInitialTabState(function (tabState) {
+    if (tabState && tabState.chromeTabId != null) {
+      chromeTabId = tabState.chromeTabId;
     }
+    if (tabState && tabState.bridgeTabId) {
+      tabId = String(tabState.bridgeTabId);
+      persistTabId(tabId);
+      if (hud) hud.updatePoolSnapshot({ tabId: tabId });
+    }
+    var wasDedicated = Boolean(tabState && tabState.dedicated);
+    if (wasDedicated && !provider.shouldAutoMount) {
+      forcedCollector = true;
+    }
+    loadAutoConnect(function (enabled) {
+      autoConnect = enabled;
+      syncMountAndRoute(true);
+      if (hudMounted && hud) hud.setAutoConnect(autoConnect);
+      refreshAccountQuota(false);
+      setTimeout(function () { refreshAccountQuota(dedicated); }, 2500);
+      if (wasDedicated || (autoConnect && (provider.shouldAutoMount || forcedCollector))) {
+        setDedicated(true);
+      }
+    });
   });
 })();

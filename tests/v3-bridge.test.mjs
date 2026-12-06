@@ -272,6 +272,197 @@ async function run() {
     assert.equal(fs.readFileSync(mediaItem.localPath).length, mediaItem.bytes);
     console.log("PASS 7: Inline base64 media persisted to disk and stripped from reply");
 
+    const trackV31Socket = (w) => {
+        if (Array.isArray(sockets)) sockets.push(w);
+        else if (sockets && typeof sockets.add === "function") sockets.add(w);
+        return w;
+    };
+    const mockRegistry = new Map();
+    const connectV31Tab = (spec) => {
+        const state = { ws: null, reloads: 0, spec };
+        mockRegistry.set(spec.tabId, state);
+        const bindOnce = (isReload) => new Promise((resolve, reject) => {
+            const w = trackV31Socket(new WebSocket(HUB_URL, { origin: spec.origin, headers: { origin: spec.origin } }));
+            state.ws = w;
+            let settled = false;
+            const finish = () => { if (!settled) { settled = true; resolve(state); } };
+            w.once("error", (err) => { if (!settled) { settled = true; reject(err); } });
+            w.on("open", () => {
+                w.send(JSON.stringify({
+                    type: "tab:register",
+                    tabId: spec.tabId,
+                    kind: "ai",
+                    platform: spec.platform,
+                    url: spec.url,
+                    title: spec.tabId,
+                    chatKey: spec.url,
+                    isEmptyChat: isReload ? false : Boolean(spec.isEmptyChat),
+                    chromeTabId: spec.chromeTabId,
+                    accountQuota: spec.accountQuota || null
+                }));
+                setTimeout(finish, 60);
+            });
+            w.on("message", (raw) => {
+                let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+                if (msg.type === "pool:snapshot") {
+                    if ((msg.poolSummary?.tabs || []).some((t) => t.tabId === spec.tabId)) finish();
+                    return;
+                }
+                if (spec.onMessage) spec.onMessage(msg, w, state);
+            });
+        });
+        state.rebind = async () => {
+            if (state.ws && state.ws.readyState === 1) {
+                try { state.ws.close(); } catch {}
+            }
+            await sleep(50);
+            state.reloads += 1;
+            await bindOnce(true);
+        };
+        return bindOnce(false);
+    };
+
+    // --- PASS 8: Account & Quota telemetry + rate-limit avoidance routing ---
+    (tabGem.ws || tabGem).send(JSON.stringify({
+        type: "tab:status",
+        chromeTabId: 101,
+        accountQuota: { account: "a@example.com", tier: "Pro", remainingText: "0 credits", rateLimited: true, todayCalls: 12 }
+    }));
+    await connectV31Tab({
+        tabId: "tab-gem-healthy",
+        platform: "gemini",
+        origin: "https://gemini.google.com",
+        url: "https://gemini.google.com/app/healthy",
+        chromeTabId: 102,
+        isEmptyChat: true,
+        accountQuota: { account: "b@example.com", tier: "Ultra", remainingText: "900 credits", rateLimited: false, todayCalls: 2 },
+        onMessage: (msg, w) => {
+            if (msg.type === "check_session") {
+                w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-gem-healthy", ok: true, isEmptyChat: true, chatKey: "https://gemini.google.com/app/healthy", chromeTabId: 102 }));
+            } else if (msg.type === "prompt") {
+                w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-gem-healthy", ok: true, reply: "Healthy tab selected", media: [], chatKey: "https://gemini.google.com/app/healthy", isEmptyChat: false, chromeTabId: 102 }));
+            }
+        }
+    });
+    await sleep(50);
+    const ps8 = await agent1.rpc("pool_status", { platform: "gemini" });
+    assert.equal(ps8.ok, true);
+    const gemLimited = ps8.result.tabs.find((t) => t.chromeTabId === 101);
+    const gemHealthy = ps8.result.tabs.find((t) => t.tabId === "tab-gem-healthy");
+    assert.ok(gemLimited && gemLimited.accountQuota?.rateLimited === true && gemLimited.accountQuota?.account === "a@example.com");
+    assert.ok(gemHealthy && gemHealthy.chromeTabId === 102 && gemHealthy.accountQuota?.tier === "Ultra" && gemHealthy.accountQuota?.rateLimited === false);
+    const c8 = await agent1.rpc("consult", {
+        projectRoot: stateDir, conversation_history_and_context: "q", task: "Pick healthy tab",
+        platform: "gemini", filePaths: [], sessionKey: "sess-quota-route"
+    });
+    assert.equal(c8.ok, true);
+    assert.equal(c8.result.tabId, "tab-gem-healthy");
+    console.log("PASS 8: Account & quota telemetry + rate-limit avoidance routing");
+
+    // --- PASS 9: Delivery timeout -> Coordinator reload_tab -> Auto-reconnect -> Redelivery ---
+    const reloadCalls = [];
+    await new Promise((resolve, reject) => {
+        const coordOrigin = "chrome-extension://testext-v31";
+        const cws = trackV31Socket(new WebSocket(HUB_URL, { origin: coordOrigin, headers: { origin: coordOrigin } }));
+        let ready = false;
+        const done = () => { if (!ready) { ready = true; resolve(cws); } };
+        cws.once("error", reject);
+        cws.on("open", () => {
+            cws.send(JSON.stringify({ type: "tab:register", tabId: "ext-coordinator", kind: "extension_coordinator", platform: "extension", title: "Test Coordinator v3.1", url: `${coordOrigin}/bg` }));
+            setTimeout(done, 60);
+        });
+        cws.on("message", (raw) => {
+            let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+            if (msg.type === "pool:snapshot" && msg.poolSummary?.coordinatorConnected) { done(); return; }
+            if (msg.type === "wake_tab" && msg.id) {
+                cws.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "ext-coordinator", ok: true }));
+            } else if (msg.type === "reload_tab") {
+                reloadCalls.push(msg.tabId);
+                cws.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "ext-coordinator", ok: true, reloaded: true, chromeTabId: msg.chromeTabId }));
+                const target = mockRegistry.get(msg.tabId);
+                if (target) target.rebind().catch(() => {});
+            }
+        });
+    });
+
+    let stuckAttempt = 0;
+    await connectV31Tab({
+        tabId: "tab-stuck", platform: "claude", origin: "https://claude.ai", url: "https://claude.ai/chat/stuck", chromeTabId: 201, isEmptyChat: true,
+        onMessage: (msg, w) => {
+            if (msg.type === "check_session") {
+                w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-stuck", ok: true, isEmptyChat: stuckAttempt === 0, chatKey: "https://claude.ai/chat/stuck", hasPrompt: false, streaming: false, chromeTabId: 201 }));
+            } else if (msg.type === "prompt") {
+                stuckAttempt += 1;
+                if (stuckAttempt === 1) w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-stuck", ok: false, error: "Prompt delivery not confirmed", errorCode: "DELIVERY_TIMEOUT", chromeTabId: 201 }));
+                else w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-stuck", ok: true, reply: "Recovered reply on tab-stuck", media: [], chatKey: "https://claude.ai/chat/stuck", isEmptyChat: false, chromeTabId: 201 }));
+            }
+        }
+    });
+    const c9 = await agent1.rpc("consult", {
+        projectRoot: stateDir, conversation_history_and_context: "r", task: "Stuck prompt test task 001",
+        platform: "claude", filePaths: [], sessionKey: "sess-reload-1"
+    });
+    assert.equal(c9.ok, true);
+    assert.equal(c9.result.tabId, "tab-stuck");
+    assert.equal(c9.result.recovered, true);
+    assert.equal(c9.result.reply, "Recovered reply on tab-stuck");
+    assert.equal(reloadCalls.filter((x) => x === "tab-stuck").length, 1);
+    console.log("PASS 9: Delivery timeout -> reload_tab -> reconnect -> redelivery");
+
+    // --- PASS 10: Idempotent Dedup after Reload (no double-submission) ---
+    let dedupPromptCalls = 0;
+    await connectV31Tab({
+        tabId: "tab-dedup", platform: "deepseek", origin: "https://chat.deepseek.com", url: "https://chat.deepseek.com/c/dedup", chromeTabId: 301, isEmptyChat: true,
+        onMessage: (msg, w, st) => {
+            if (msg.type === "check_session") {
+                const doneAfterReload = st.reloads > 0 && Boolean(msg.promptFingerprint);
+                w.send(JSON.stringify({
+                    type: "tab:result", id: msg.id, tabId: "tab-dedup", ok: true, isEmptyChat: !doneAfterReload,
+                    chatKey: "https://chat.deepseek.com/c/dedup", hasPrompt: doneAfterReload, streaming: false,
+                    lastReply: doneAfterReload ? "Already finished after reload" : undefined, chromeTabId: 301
+                }));
+            } else if (msg.type === "prompt") {
+                dedupPromptCalls += 1;
+                w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-dedup", ok: false, error: "First token timeout", errorCode: "FIRST_TOKEN_TIMEOUT", chromeTabId: 301 }));
+            }
+        }
+    });
+    const c10 = await agent1.rpc("consult", {
+        projectRoot: stateDir, conversation_history_and_context: "d", task: "Idempotent dedup check after reload 002",
+        platform: "deepseek", filePaths: [], sessionKey: "sess-dedup-1"
+    });
+    assert.equal(c10.ok, true);
+    assert.equal(c10.result.tabId, "tab-dedup");
+    assert.equal(c10.result.recovered, true);
+    assert.equal(c10.result.reply, "Already finished after reload");
+    assert.equal(dedupPromptCalls, 1);
+    console.log("PASS 10: Idempotent dedup after reload (no double-submission)");
+
+    // --- PASS 11: Max Reload Retries Exhausted (2) -> Automatic Failover to Another Idle Tab ---
+    await connectV31Tab({
+        tabId: "tab-broken", platform: "chatgpt", origin: "https://chatgpt.com", url: "https://chatgpt.com/c/broken", chromeTabId: 401, isEmptyChat: true,
+        onMessage: (msg, w) => {
+            if (msg.type === "check_session") w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-broken", ok: true, isEmptyChat: true, chatKey: "https://chatgpt.com/c/broken", hasPrompt: false, streaming: false, chromeTabId: 401 }));
+            else if (msg.type === "prompt") w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-broken", ok: false, error: "Composer wedged", errorCode: "DELIVERY_TIMEOUT", chromeTabId: 401 }));
+        }
+    });
+    await connectV31Tab({
+        tabId: "tab-backup", platform: "chatgpt", origin: "https://chatgpt.com", url: "https://chatgpt.com/c/backup", chromeTabId: 402, isEmptyChat: false,
+        onMessage: (msg, w) => {
+            if (msg.type === "check_session") w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-backup", ok: true, isEmptyChat: false, chatKey: "https://chatgpt.com/c/backup", hasPrompt: false, streaming: false, chromeTabId: 402 }));
+            else if (msg.type === "prompt") w.send(JSON.stringify({ type: "tab:result", id: msg.id, tabId: "tab-backup", ok: true, reply: "Backup tab handled it", media: [], chatKey: "https://chatgpt.com/c/backup", isEmptyChat: false, chromeTabId: 402 }));
+        }
+    });
+    const c11 = await agent1.rpc("consult", {
+        projectRoot: stateDir, conversation_history_and_context: "f", task: "Failover after two reload retries 003",
+        platform: "chatgpt", filePaths: [], sessionKey: "sess-failover-1"
+    });
+    assert.equal(c11.ok, true);
+    assert.equal(c11.result.tabId, "tab-backup");
+    assert.equal(c11.result.reply, "Backup tab handled it");
+    assert.equal(reloadCalls.filter((x) => x === "tab-broken").length, 2);
+    console.log("PASS 11: Max reload retries (2) -> automatic failover to backup tab");
+
     console.log("ALL TESTS PASSED");
   } finally {
     for (const s of sockets) {

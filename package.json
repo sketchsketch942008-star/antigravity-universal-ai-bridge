@@ -1,6 +1,6 @@
 {
   "name": "antigravity-universal-ai-bridge",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Multi-agent Web AI & Workspace Bridge (Gemini, Grok, Claude, ChatGPT, DeepSeek, Drive, Gmail) with scheduler for Antigravity IDE.",
   "private": true,
   "type": "commonjs",

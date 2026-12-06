@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Antigravity Universal AI Bridge",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Universal Web AI & Workspace Bridge for Antigravity IDE. Powered by Trignod.ai",
   "permissions": ["storage", "alarms", "tabs", "activeTab", "scripting"],
   "host_permissions": ["https://*/*", "http://*/*"],

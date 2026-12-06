@@ -26,10 +26,71 @@ function scheduleReconnect() {
   }, RECONNECT_MS);
 }
 
+const DEDICATED_TABS_KEY = "ag_dedicated_tabs";
+const KEEPALIVE_PORT = "ag-bridge-keepalive";
+let dedicatedStoreQueue = Promise.resolve();
+
+function getDedicatedStore() {
+  return (chrome.storage && chrome.storage.session) ? chrome.storage.session : chrome.storage.local;
+}
+
+function readDedicatedTabs() {
+  const store = getDedicatedStore();
+  return new Promise((resolve) => {
+    try {
+      store.get([DEDICATED_TABS_KEY], (res) => {
+        const raw = res && res[DEDICATED_TABS_KEY];
+        resolve(raw && typeof raw === "object" ? { ...raw } : {});
+      });
+    } catch (_) {
+      resolve({});
+    }
+  });
+}
+
+function writeDedicatedTabs(map) {
+  const store = getDedicatedStore();
+  return new Promise((resolve) => {
+    try {
+      store.set({ [DEDICATED_TABS_KEY]: map }, () => resolve());
+    } catch (_) {
+      resolve();
+    }
+  });
+}
+
+function updateDedicatedTabs(mutator) {
+  const op = dedicatedStoreQueue.then(async () => {
+    const map = await readDedicatedTabs();
+    const res = await mutator(map);
+    await writeDedicatedTabs(map);
+    return res;
+  });
+  dedicatedStoreQueue = op.catch(() => {});
+  return op;
+}
+
+async function setTabAutoDiscardable(tabId, autoDiscardable) {
+  const numId = Number(tabId);
+  if (tabId == null || !Number.isFinite(numId)) return;
+  try {
+    await chrome.tabs.update(numId, { autoDiscardable: Boolean(autoDiscardable) });
+  } catch (_) {}
+}
+
+async function enforceDedicatedTabsNoDiscard() {
+  const map = await readDedicatedTabs();
+  for (const rec of Object.values(map)) {
+    if (rec && rec.dedicated && rec.chromeTabId != null) {
+      await setTabAutoDiscardable(rec.chromeTabId, false);
+    }
+  }
+}
+
 function ensureAlarm() {
   chrome.alarms.get(ALARM_NAME, (existing) => {
-    if (!existing) {
-      chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+    if (!existing || existing.periodInMinutes !== 0.5) {
+      chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
     }
   });
 }
@@ -114,13 +175,162 @@ async function fetchUrlAsDataUrl(url, maxBytes = 15 * 1024 * 1024) {
   return `data:${mime};base64,${arrayBufferToBase64(buf)}`;
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (!msg || msg.type !== "AG_FETCH_MEDIA_BASE64") return false;
-  fetchUrlAsDataUrl(msg.url, msg.maxBytes || 15 * 1024 * 1024)
-    .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
-    .catch((err) => sendResponse({ ok: false, error: String(err && err.message || err) }));
-  return true;
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || !msg.type) return false;
+
+  if (msg.type === "AG_FETCH_MEDIA_BASE64") {
+    fetchUrlAsDataUrl(msg.url, msg.maxBytes || 15 * 1024 * 1024)
+      .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
+      .catch((err) => sendResponse({ ok: false, error: String(err && err.message || err) }));
+    return true;
+  }
+
+  if (msg.type === "AG_GET_TAB_STATE") {
+    const chromeTabId = sender && sender.tab && sender.tab.id != null ? sender.tab.id : null;
+    if (chromeTabId == null) {
+      sendResponse({ ok: true, chromeTabId: null, dedicated: false, bridgeTabId: "" });
+      return false;
+    }
+    readDedicatedTabs().then(async (map) => {
+      const rec = map[String(chromeTabId)];
+      const dedicated = Boolean(rec && rec.dedicated);
+      if (dedicated) await setTabAutoDiscardable(chromeTabId, false);
+      sendResponse({
+        ok: true,
+        chromeTabId,
+        dedicated,
+        bridgeTabId: (rec && rec.bridgeTabId) || ""
+      });
+    });
+    return true;
+  }
+
+  if (msg.type === "AG_SET_TAB_DEDICATED") {
+    const chromeTabId = sender && sender.tab && sender.tab.id != null ? sender.tab.id : null;
+    if (chromeTabId == null) {
+      sendResponse({ ok: false, error: "No sender tab id available." });
+      return false;
+    }
+    const dedicated = Boolean(msg.dedicated);
+    updateDedicatedTabs(async (map) => {
+      const key = String(chromeTabId);
+      if (dedicated) {
+        const prev = map[key] || {};
+        const bridgeTabId = String(msg.bridgeTabId || prev.bridgeTabId || "");
+        map[key] = { chromeTabId, bridgeTabId, dedicated: true, updatedAt: Date.now() };
+        await setTabAutoDiscardable(chromeTabId, false);
+        return map[key];
+      }
+      delete map[key];
+      await setTabAutoDiscardable(chromeTabId, true);
+      return null;
+    }).then((rec) => {
+      sendResponse({
+        ok: true,
+        chromeTabId,
+        dedicated,
+        bridgeTabId: (rec && rec.bridgeTabId) || ""
+      });
+    });
+    return true;
+  }
+
+  return false;
 });
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    updateDedicatedTabs((map) => {
+      delete map[String(tabId)];
+    });
+  });
+}
+
+if (chrome.runtime && chrome.runtime.onConnect) {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== KEEPALIVE_PORT) return;
+    const senderTabId = port.sender && port.sender.tab ? port.sender.tab.id : null;
+    if (senderTabId != null) {
+      readDedicatedTabs().then((map) => {
+        const rec = map[String(senderTabId)];
+        if (rec && rec.dedicated) setTabAutoDiscardable(senderTabId, false);
+      });
+    }
+    port.onMessage.addListener((m) => {
+      if (m && m.type === "ping") {
+        try { port.postMessage({ type: "pong", ts: Date.now() }); } catch (_) {}
+        connectWs();
+      }
+    });
+    port.onDisconnect.addListener(() => {});
+  });
+}
+
+function normalizeOriginPath(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    let p = u.pathname || "/";
+    while (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+    return u.origin + p;
+  } catch (_) {
+    return "";
+  }
+}
+
+async function handleReloadTab(msg) {
+  const { id, tabId, chromeTabId, url } = msg;
+  try {
+    let target = null;
+    if (chromeTabId != null && chromeTabId !== "" && Number.isFinite(Number(chromeTabId))) {
+      try {
+        target = await chrome.tabs.get(Number(chromeTabId));
+      } catch (_) {
+        target = null;
+      }
+    }
+    if (!target && url) {
+      const allTabs = await chrome.tabs.query({});
+      const exactUrl = String(url);
+      const baseKey = normalizeOriginPath(exactUrl);
+      target = allTabs.find((t) => t && t.id != null && t.url === exactUrl)
+        || (baseKey ? allTabs.find((t) => t && t.id != null && normalizeOriginPath(t.url) === baseKey) : null)
+        || null;
+    }
+    if (!target || target.id == null) {
+      sendWs({ type: "tab:result", id, tabId: TAB_ID, ok: false, error: "Target tab not found for reload." });
+      return;
+    }
+    const targetTabId = target.id;
+    await updateDedicatedTabs((map) => {
+      const prev = map[String(targetTabId)] || {};
+      map[String(targetTabId)] = {
+        chromeTabId: targetTabId,
+        bridgeTabId: String(tabId || prev.bridgeTabId || ""),
+        dedicated: true,
+        updatedAt: Date.now()
+      };
+    });
+    await setTabAutoDiscardable(targetTabId, false);
+    await chrome.tabs.reload(targetTabId, { bypassCache: false });
+    sendWs({ type: "tab:result", id, tabId: TAB_ID, ok: true, reloaded: true, chromeTabId: targetTabId });
+  } catch (err) {
+    sendWs({ type: "tab:result", id, tabId: TAB_ID, ok: false, error: String(err && err.message || err) });
+  }
+}
+
+async function handleWakeTab(msg) {
+  const { id, chromeTabId } = msg;
+  const targetTabId = Number(chromeTabId);
+  if (chromeTabId == null || chromeTabId === "" || !Number.isFinite(targetTabId)) {
+    sendWs({ type: "tab:result", id, tabId: TAB_ID, ok: false, error: "Invalid chromeTabId." });
+    return;
+  }
+  await setTabAutoDiscardable(targetTabId, false);
+  try {
+    await chrome.tabs.sendMessage(targetTabId, { type: "AG_KEEPALIVE_WAKE" });
+  } catch (_) {}
+  sendWs({ type: "tab:result", id, tabId: TAB_ID, ok: true });
+}
 
 async function handleCollectDom(msg) {
   const { id, urlPattern, selector, maxChars } = msg;
@@ -215,6 +425,8 @@ function connectWs() {
     if (!msg || !msg.type) return;
     if (msg.type === "pool:snapshot") handlePoolSnapshot(msg);
     else if (msg.type === "collect_dom") handleCollectDom(msg);
+    else if (msg.type === "reload_tab") handleReloadTab(msg);
+    else if (msg.type === "wake_tab") handleWakeTab(msg);
   };
 
   ws.onerror = () => {
@@ -229,10 +441,13 @@ function connectWs() {
   };
 }
 
-chrome.runtime.onInstalled.addListener(() => { ensureAlarm(); connectWs(); });
-chrome.runtime.onStartup.addListener(() => { ensureAlarm(); connectWs(); });
+chrome.runtime.onInstalled.addListener(() => { ensureAlarm(); enforceDedicatedTabsNoDiscard(); connectWs(); });
+chrome.runtime.onStartup.addListener(() => { ensureAlarm(); enforceDedicatedTabsNoDiscard(); connectWs(); });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm && alarm.name === ALARM_NAME) connectWs();
+  if (alarm && alarm.name === ALARM_NAME) {
+    enforceDedicatedTabsNoDiscard();
+    connectWs();
+  }
 });
 
 chrome.action.onClicked.addListener(async (tab) => {
@@ -247,4 +462,5 @@ chrome.action.onClicked.addListener(async (tab) => {
 });
 
 ensureAlarm();
+enforceDedicatedTabsNoDiscard();
 connectWs();

@@ -35,6 +35,9 @@
     ".timer{font-variant-numeric:tabular-nums;font-size:11px;font-weight:600;color:#58a6ff;display:none;}",
     ".timer.show{display:inline;}",
     ".badge{padding:2px 7px;border-radius:999px;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.08);font-weight:600;font-size:11px;color:#e6edf3;max-width:110px;overflow:hidden;text-overflow:ellipsis;}",
+    ".quota-chip{display:none;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);font-size:10.5px;font-weight:600;color:#c9d1d9;font-variant-numeric:tabular-nums;max-width:132px;overflow:hidden;text-overflow:ellipsis;}",
+    ".quota-chip.ok{background:rgba(63,185,80,0.14);border-color:rgba(63,185,80,0.38);color:#3fb950;}",
+    ".quota-chip.warn{background:rgba(248,81,73,0.16);border-color:rgba(248,81,73,0.42);color:#ff7b72;}",
     ".pool-stat{font-size:11px;color:#8b949e;font-variant-numeric:tabular-nums;}",
     ".sep{width:1px;height:14px;background:rgba(255,255,255,0.1);}",
     ".sw{position:relative;width:28px;height:16px;border-radius:999px;background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.12);cursor:pointer;padding:0;transition:background .15s;}",
@@ -45,7 +48,7 @@
     ".icon-btn:hover{background:rgba(255,255,255,0.08);color:#e6edf3;}",
     ".chev svg{transition:transform .18s;}",
     ".chev.open svg{transform:rotate(180deg);}",
-    ".drawer{width:320px;max-height:420px;overflow-y:auto;border-radius:12px;padding:12px;display:none;flex-direction:column;gap:12px;user-select:text;}",
+    ".drawer{width:320px;max-height:460px;overflow-y:auto;border-radius:12px;padding:12px;display:none;flex-direction:column;gap:12px;user-select:text;}",
     ".drawer.open{display:flex;}",
     ".sec{display:flex;flex-direction:column;gap:6px;}",
     ".sec-hdr{display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:600;letter-spacing:0.03em;text-transform:uppercase;color:#8b949e;}",
@@ -59,6 +62,15 @@
     ".tag{font-size:10px;font-weight:600;padding:1px 6px;border-radius:4px;flex-shrink:0;}",
     ".tag.idle{background:rgba(63,185,80,0.16);color:#3fb950;}",
     ".tag.busy{background:rgba(88,166,255,0.18);color:#58a6ff;}",
+    ".tag.warn{background:rgba(210,153,34,0.18);color:#e3b341;}",
+    ".tag.limit{background:rgba(248,81,73,0.18);color:#ff7b72;}",
+    ".quota-card{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:rgba(255,255,255,0.035);border:1px solid rgba(255,255,255,0.07);}",
+    ".q-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;}",
+    ".q-acct-wrap{display:flex;align-items:center;gap:6px;min-width:0;flex:1;}",
+    ".q-acct{font-size:12px;font-weight:500;color:#e6edf3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}",
+    ".q-sub{font-size:10.5px;color:#8b949e;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}",
+    ".q-note{font-size:10px;color:#8b949e;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}",
+    ".q-note.warn{color:#e3b341;}",
     ".actions-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);}",
     ".btn{font-family:inherit;font-size:11px;font-weight:500;padding:5px 9px;border-radius:6px;border:1px solid rgba(255,255,255,0.12);background:rgba(255,255,255,0.06);color:#e6edf3;cursor:pointer;transition:background .15s;}",
     ".btn:hover{background:rgba(255,255,255,0.12);}",
@@ -95,6 +107,12 @@
     return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r;
   }
 
+  function clipText(str, maxLen) {
+    var s = String(str == null ? "" : str).replace(/\s+/g, " ").trim();
+    if (!maxLen || s.length <= maxLen) return s;
+    return s.slice(0, Math.max(1, maxLen - 2)).replace(/\s+$/, "") + "..";
+  }
+
   function buildStatusSvg(state) {
     var svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("viewBox", "0 0 14 14");
@@ -115,7 +133,7 @@
     } else if (state === "connected") {
       c.setAttribute("r", "4.8"); c.setAttribute("fill", "none");
       c.setAttribute("stroke", "#3fb950"); c.setAttribute("stroke-width", "2.2");
-    } else if (state === "connecting") {
+    } else if (state === "connecting" || state === "recovering") {
       svg.classList.add("pulse");
       c.setAttribute("r", "4.8"); c.setAttribute("fill", "none");
       c.setAttribute("stroke", "#d29922"); c.setAttribute("stroke-width", "2.2");
@@ -165,13 +183,14 @@
     var currentState = "standby";
     var currentProvider = cfg.provider || { name: "Page" };
     var currentTabId = cfg.tabId != null ? cfg.tabId : null;
+    var currentQuota = cfg.accountQuota || null;
     var pos = { x: null, y: 12 };
     var workStart = 0;
     var workTimer = null;
     var toastTimer = null;
 
-    var wrap, pill, statusBox, timerEl, badgeEl, poolStatEl, dedicateSw, chevBtn;
-    var drawer, queueTag, poolList, autoSw, schedList, formWrap, fName, fInt, fPrompt, toastEl;
+    var wrap, pill, statusBox, timerEl, badgeEl, quotaChipEl, poolStatEl, dedicateSw, chevBtn;
+    var drawer, qAcctEl, qTierEl, qStatusEl, qRemEl, qCallsEl, qNoteEl, queueTag, poolList, autoSw, schedList, formWrap, fName, fInt, fPrompt, toastEl;
 
     function clampAndApplyPos(nx, ny) {
       if (!wrap) return;
@@ -189,7 +208,7 @@
     function onResize() { clampAndApplyPos(pos.x, pos.y); }
 
     function setState(state, detail) {
-      var next = (state === "connecting" || state === "connected" || state === "working") ? state : "standby";
+      var next = (state === "connecting" || state === "recovering" || state === "connected" || state === "working") ? state : "standby";
       currentState = next;
       if (statusBox) {
         statusBox.textContent = "";
@@ -223,6 +242,81 @@
       if (autoSw) autoSw.setAttribute("aria-checked", autoConnect ? "true" : "false");
     }
 
+    function setAccountQuota(q) {
+      var d = (q && typeof q === "object") ? q : {};
+      currentQuota = d;
+      var acct = d.account ? String(d.account).trim() : "";
+      var tier = d.tier ? String(d.tier).trim() : "";
+      var rem = d.remainingText ? String(d.remainingText).trim() : "";
+      var rst = d.resetText ? String(d.resetText).trim() : "";
+      var limited = Boolean(d.rateLimited);
+      var limReason = d.rateLimitReason ? String(d.rateLimitReason).trim() : "";
+      var todayCalls = Math.max(0, Number(d.todayCalls) || 0);
+      var sessionCalls = Math.max(0, Number(d.sessionCalls) || 0);
+
+      if (quotaChipEl) {
+        var chipText = "";
+        var chipCls = "quota-chip";
+        if (limited) {
+          chipCls = "quota-chip warn";
+          chipText = todayCalls > 0 ? ("Limit \u00b7 " + todayCalls + "c") : "Limit";
+        } else if (rem) {
+          chipCls = "quota-chip ok";
+          chipText = clipText(rem, 18);
+        } else if (tier) {
+          chipText = tier + (todayCalls > 0 ? " \u00b7 " + todayCalls + "c" : "");
+        } else if (todayCalls > 0) {
+          chipText = todayCalls + " calls";
+        }
+        if (chipText) {
+          quotaChipEl.className = chipCls;
+          quotaChipEl.textContent = chipText;
+          quotaChipEl.style.display = "inline-block";
+        } else {
+          quotaChipEl.className = "quota-chip";
+          quotaChipEl.textContent = "";
+          quotaChipEl.style.display = "none";
+        }
+        var tips = [];
+        if (acct) tips.push("Account: " + acct);
+        if (tier) tips.push("Tier: " + tier);
+        if (rem) tips.push("Quota: " + rem);
+        if (todayCalls > 0 || sessionCalls > 0) tips.push("Today: " + todayCalls + " | Tab: " + sessionCalls);
+        if (rst) tips.push("Reset: " + rst);
+        if (limReason) tips.push("Limit: " + limReason);
+        else if (limited) tips.push("Status: Rate limited");
+        quotaChipEl.title = tips.join(" \u00b7 ");
+      }
+
+      if (qAcctEl) {
+        qAcctEl.textContent = acct || "Active session";
+        qAcctEl.title = acct || "Active session";
+      }
+      if (qTierEl) {
+        qTierEl.textContent = tier;
+        qTierEl.style.display = tier ? "inline-block" : "none";
+      }
+      if (qStatusEl) {
+        qStatusEl.className = "tag " + (limited ? "limit" : "idle");
+        qStatusEl.textContent = limited ? "LIMIT" : "OK";
+      }
+      if (qRemEl) {
+        qRemEl.textContent = rem || "Quota: monitored";
+        qRemEl.title = rem || "Quota: monitored";
+      }
+      if (qCallsEl) {
+        qCallsEl.textContent = "Today: " + todayCalls + " | Tab: " + sessionCalls;
+      }
+      if (qNoteEl) {
+        var note = limReason || rst;
+        qNoteEl.textContent = note;
+        qNoteEl.title = note;
+        qNoteEl.className = "q-note" + (limited || limReason ? " warn" : "");
+        qNoteEl.style.display = note ? "block" : "none";
+      }
+      if (mounted) clampAndApplyPos(pos.x, pos.y);
+    }
+
     function renderPool(summary, topQueueDepth) {
       var idle = Number(summary && (summary.idleAiTabs != null ? summary.idleAiTabs : summary.idle)) || 0;
       var busy = Number(summary && (summary.busyAiTabs != null ? summary.busyAiTabs : summary.busy)) || 0;
@@ -242,11 +336,27 @@
         var row = el("div", "row" + (isCur ? " current" : ""));
         var main = el("div", "row-main");
         var label = (t.platform || t.provider || "Tab") + (t.kind ? " / " + t.kind : "") + (isCur ? " (This Tab)" : "");
+        var subText = label;
+        var aq = t.accountQuota;
+        if (aq && typeof aq === "object") {
+          var qp = [];
+          if (aq.tier) qp.push(String(aq.tier).trim());
+          if (aq.rateLimited) qp.push("LIMIT");
+          else if (aq.remainingText) qp.push(clipText(aq.remainingText, 18));
+          var tc = Math.max(0, Number(aq.todayCalls) || 0);
+          if (tc > 0) qp.push(tc + "c");
+          if (qp.length) subText = label + " \u00b7 " + qp.join(" \u00b7 ");
+        }
         main.appendChild(el("div", "row-title", t.title || label));
-        main.appendChild(el("div", "row-sub", label));
-        var isBusy = Boolean(t.busy || t.status === "busy" || t.state === "busy" || t.state === "working");
+        var subEl = el("div", "row-sub", subText);
+        subEl.title = subText;
+        main.appendChild(subEl);
+        var isRecovering = Boolean(t.state === "recovering" || t.status === "recovering");
+        var isBusy = !isRecovering && Boolean(t.busy || t.status === "busy" || t.state === "busy" || t.state === "working");
+        var tagCls = isRecovering ? "warn" : (isBusy ? "busy" : "idle");
+        var tagTxt = isRecovering ? "RELOAD" : (isBusy ? "BUSY" : "IDLE");
         row.appendChild(main);
-        row.appendChild(el("span", "tag " + (isBusy ? "busy" : "idle"), isBusy ? "BUSY" : "IDLE"));
+        row.appendChild(el("span", "tag " + tagCls, tagTxt));
         poolList.appendChild(row);
       }
     }
@@ -304,6 +414,7 @@
     function updatePoolSnapshot(snapshot) {
       if (!snapshot || typeof snapshot !== "object") return;
       if (snapshot.tabId != null) currentTabId = snapshot.tabId;
+      if (snapshot.accountQuota) setAccountQuota(snapshot.accountQuota);
       if (snapshot.poolSummary) renderPool(snapshot.poolSummary, snapshot.queueDepth);
       var rawSched = snapshot.schedules || (snapshot.poolSummary && snapshot.poolSummary.schedules);
       var list = Array.isArray(rawSched) ? rawSched : (rawSched && Array.isArray(rawSched.schedules) ? rawSched.schedules : null);
@@ -356,6 +467,7 @@
       statusBox = el("div", "status");
       timerEl = el("span", "timer", "00:00");
       badgeEl = el("span", "badge", currentProvider.name || "Page");
+      quotaChipEl = el("span", "quota-chip");
       poolStatEl = el("span", "pool-stat", "0 Idle / 0 Busy");
 
       dedicateSw = el("button", "sw");
@@ -380,10 +492,37 @@
       });
 
       pill.appendChild(grip); pill.appendChild(statusBox); pill.appendChild(badgeEl);
-      pill.appendChild(poolStatEl); pill.appendChild(el("span", "sep"));
+      pill.appendChild(quotaChipEl); pill.appendChild(poolStatEl); pill.appendChild(el("span", "sep"));
       pill.appendChild(dedicateSw); pill.appendChild(chevBtn);
 
       drawer = el("div", "drawer surface");
+
+      var s0 = el("div", "sec");
+      var s0h = el("div", "sec-hdr");
+      s0h.appendChild(el("span", "", "Account & Quota"));
+      var refQuotaBtn = el("button", "btn sm", "Refresh");
+      refQuotaBtn.type = "button";
+      refQuotaBtn.addEventListener("click", function () {
+        if (typeof cfg.onRefreshQuota === "function") cfg.onRefreshQuota();
+      });
+      s0h.appendChild(refQuotaBtn);
+      var qCard = el("div", "quota-card");
+      var qRow1 = el("div", "q-row");
+      var qAcctWrap = el("div", "q-acct-wrap");
+      qAcctEl = el("span", "q-acct", "Active session");
+      qTierEl = el("span", "meta-tag");
+      qTierEl.style.display = "none";
+      qAcctWrap.appendChild(qAcctEl); qAcctWrap.appendChild(qTierEl);
+      qStatusEl = el("span", "tag idle", "OK");
+      qRow1.appendChild(qAcctWrap); qRow1.appendChild(qStatusEl);
+      var qRow2 = el("div", "q-row");
+      qRemEl = el("span", "q-sub", "Quota: monitored");
+      qCallsEl = el("span", "q-sub", "Today: 0 | Tab: 0");
+      qRow2.appendChild(qRemEl); qRow2.appendChild(qCallsEl);
+      qNoteEl = el("div", "q-note");
+      qNoteEl.style.display = "none";
+      qCard.appendChild(qRow1); qCard.appendChild(qRow2); qCard.appendChild(qNoteEl);
+      s0.appendChild(s0h); s0.appendChild(qCard);
 
       var s1 = el("div", "sec");
       var s1h = el("div", "sec-hdr");
@@ -452,11 +591,12 @@
       schedList.appendChild(el("div", "empty", "No schedules configured."));
       s3.appendChild(s3h); s3.appendChild(formWrap); s3.appendChild(schedList);
 
-      drawer.appendChild(s1); drawer.appendChild(s2); drawer.appendChild(s3);
+      drawer.appendChild(s0); drawer.appendChild(s1); drawer.appendChild(s2); drawer.appendChild(s3);
       wrap.appendChild(pill); wrap.appendChild(drawer);
       toastEl = el("div", "toast surface");
       shadow.appendChild(wrap); shadow.appendChild(toastEl);
       setState(currentState);
+      setAccountQuota(currentQuota);
     }
 
     function mount() {
@@ -494,6 +634,7 @@
       setState: setState,
       setProvider: setProvider,
       setAutoConnect: setAutoConnect,
+      setAccountQuota: setAccountQuota,
       updatePoolSnapshot: updatePoolSnapshot,
       showToast: showToast
     };
