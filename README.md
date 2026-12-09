@@ -28,6 +28,11 @@ Gemini · AI Studio · Claude · ChatGPT · Grok · DeepSeek · Google Drive · 
 
 Instead of relying on external API keys or manual copy-pasting between editor and browser, MCP tool calls from one or more Antigravity IDE sessions route through a shared local Hub daemon to dedicated browser tabs, stream back architectural answers or hydrated media paths, inspect open Workspace tabs in read-only mode, capture arbitrary webpage snapshots, and run scheduled tasks.
 
+### Support This Project / 支持我们
+
+If this open-source fork helps your daily AI workflow, you are welcome to support our continued maintenance by visiting our 16688 shop:
+如果这个开源增强版调度桥对你的日常 AI 开发有所帮助，欢迎光临我们的 **16688 官方小店** 购买支持：[https://www.16688.com.cn/shop/S314696](https://www.16688.com.cn/shop/S314696)
+
 ## What's new in v3.0.0
 
 Compared with upstream `v2.2.1` (single-process, single-tab), `v3.0.0` re-architects the bridge into a multi-session Hub and expanded MV3 coordinator suite:
